@@ -52,6 +52,26 @@ them replace the profile's: `User-Agent`, `Accept-Encoding`,
 headers, `Upgrade-Insecure-Requests` and `Priority`. `Accept` and every
 other header stay the caller's.
 
+## Arguments in a config file
+
+A command line can be read by every process on the machine, and the
+arguments latchkey hands curl carry credentials. So latchkey (3.28 and
+later, where the system has `/dev/fd`) writes them to a curl config
+file instead and runs the router as `curl [-q] --config /dev/fd/3`. The
+file is deleted before it is written, so it has no name and reaches
+curl only as an inherited descriptor.
+
+The router reads that file back into the arguments it stands for and
+routes by them exactly as it routes a command line: the marker headers,
+the matched service and the URL are all found there. It hands the curl
+it picks a config file of its own, made the same way, so the arguments
+it adds (`--impersonate`, a desktop gateway's password) stay off the
+command line too. A `-q` in front stays in front.
+
+Only that exact shape is read this way: `--config <file>` (or `-K`),
+alone or behind `-q`/`--disable`. Any other invocation is a command
+line, as before, and a `--config` inside it is curl's to handle.
+
 ## The desktop proxy
 
 A request can be made to leave from one of the user's own computers

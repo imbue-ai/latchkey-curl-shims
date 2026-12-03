@@ -4,7 +4,7 @@
 //! stripped, an unmarked one execs the `curl` on PATH untouched, and one
 //! whose desktop-proxy rules name a connected desktop execs that `curl`
 //! against that desktop's gateway. Both targets are fake scripts that
-//! print their argv.
+//! print their argv, and the config file they were handed if any.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -34,7 +34,10 @@ fn write_fake(dir: &Path, name: &str, banner: &str) {
     let path = dir.join(name);
     fs::write(
         &path,
-        format!("#!/bin/sh\necho \"{banner}\"\nprintf '%s\\n' \"$@\"\n"),
+        format!(
+            "#!/bin/sh\necho \"{banner}\"\nprintf '%s\\n' \"$@\"\n\
+             while [ $# -gt 0 ]; do if [ \"$1\" = --config ]; then cat \"$2\"; fi; shift; done\n"
+        ),
     )
     .unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -711,4 +714,159 @@ fn marked_invocation_keeps_only_the_callers_request_headers() {
             "https://slack.com/api/auth.test",
         ])
     );
+}
+
+/// What a fake curl printed for a concealed invocation: its banner, the
+/// arguments in front of the config file, and the file's lines. The
+/// descriptor the file arrives on is the router's to pick.
+fn concealed(got: &[String]) -> (Vec<String>, Vec<String>) {
+    let config_flag = got
+        .iter()
+        .position(|line| line == "--config")
+        .unwrap_or_else(|| panic!("no --config in {got:?}"));
+    assert!(
+        got[config_flag + 1].starts_with("/dev/fd/"),
+        "the config file is not an inherited descriptor: {got:?}"
+    );
+    (got[..config_flag].to_vec(), got[config_flag + 2..].to_vec())
+}
+
+/// Latchkey's concealed invocation: the arguments in a file the router
+/// inherits on descriptor 3, with nothing on the command line but where
+/// to find them.
+fn with_config_on_descriptor_3(command: &Command, config: &Path, leading: &[&str]) -> Command {
+    let mut shell = Command::new("sh");
+    shell
+        .arg("-c")
+        .arg(r#"config="$1"; shift; exec "$@" --config /dev/fd/3 3< "$config""#)
+        .arg("sh")
+        .arg(config)
+        .arg(command.get_program())
+        .args(leading);
+    for (name, value) in command.get_envs() {
+        match value {
+            Some(value) => shell.env(name, value),
+            None => shell.env_remove(name),
+        };
+    }
+    shell
+}
+
+#[test]
+fn concealed_marked_invocation_execs_the_impersonator_with_concealed_arguments() {
+    let sandbox = Sandbox::new("concealed-marked");
+    let config = sandbox.write_file(
+        "config",
+        concat!(
+            "-sS\n",
+            "-H \"User-Agent: curl/8.7.1\"\n",
+            "-H \"X-Imbue-Impersonate: chrome131\"\n",
+            "-H \"Authorization: Bearer a \\\"quoted\\\" token\"\n",
+            "-d \"{\\\"text\\\": \\\"two\\nlines\\\"}\"\n",
+            "url = \"https://example.com/\"\n",
+        ),
+    );
+    let got = run(&mut with_config_on_descriptor_3(
+        &sandbox.router(),
+        &config,
+        &["-q"],
+    ));
+    let (arguments, written) = concealed(&got);
+    // curl honors -q only as its first argument.
+    assert_eq!(arguments, lines(&["impersonator", "-q"]));
+    assert_eq!(
+        written,
+        lines(&[
+            "--impersonate \"chrome131\"",
+            "-sS",
+            "-H \"Authorization: Bearer a \\\"quoted\\\" token\"",
+            "-d \"{\\\"text\\\": \\\"two\\nlines\\\"}\"",
+            "--url \"https://example.com/\"",
+        ])
+    );
+}
+
+#[test]
+fn concealed_unmarked_invocation_execs_the_curl_on_path_without_our_headers() {
+    let sandbox = Sandbox::new("concealed-system-curl");
+    let config = sandbox.write_file(
+        "config",
+        concat!(
+            "-H \"X-Latchkey-Matched-Service: slack\"\n",
+            "-sS\n",
+            "-H \"Accept: */*\"\n",
+            "url = \"https://example.com/\"\n",
+        ),
+    );
+    let got = run(&mut with_config_on_descriptor_3(
+        &sandbox.router_with_fake_system_curl(),
+        &config,
+        &[],
+    ));
+    let (arguments, written) = concealed(&got);
+    assert_eq!(arguments, lines(&["system-curl"]));
+    assert_eq!(
+        written,
+        lines(&[
+            "-sS",
+            "-H \"Accept: */*\"",
+            "--url \"https://example.com/\"",
+        ])
+    );
+}
+
+#[test]
+fn concealed_request_matching_the_desktop_proxy_config_goes_to_the_gateway_concealed() {
+    let sandbox = Sandbox::new("concealed-desktop-proxy");
+    let rules = sandbox.write_desktop_proxy_config("desktop-proxy.json", r#"{"slack": true}"#);
+    sandbox.write_device_record(
+        "laptop-at-home",
+        r#"{"port": 40002, "gateway_password": "hunter2", "permissions_override": "override.jwt"}"#,
+        Duration::from_secs(20),
+    );
+    let config = sandbox.write_file(
+        "config",
+        concat!(
+            "-H \"X-Latchkey-Matched-Service: slack\"\n",
+            "-sS\n",
+            "-H \"X-Imbue-Impersonate: 1\"\n",
+            "--data-binary \"@-\"\n",
+            "url = \"https://slack.com/api/users.list\"\n",
+        ),
+    );
+    let mut router = sandbox.router_with_fake_system_curl();
+    router.env("LATCHKEY_DESKTOP_PROXY_CONFIG", &rules);
+    let got = run(&mut with_config_on_descriptor_3(&router, &config, &[]));
+    let (arguments, written) = concealed(&got);
+    // The desktop's secrets are in the file with the caller's, not on the
+    // command line.
+    assert_eq!(arguments, lines(&["system-curl"]));
+    assert_eq!(
+        written,
+        lines(&[
+            "-H \"X-Latchkey-Gateway-No-Credentials: 1\"",
+            "-H \"X-Latchkey-Gateway-Password: hunter2\"",
+            "-H \"X-Latchkey-Gateway-Permissions-Override: override.jwt\"",
+            "-sS",
+            "-H \"X-Imbue-Impersonate: 1\"",
+            "--data-binary \"@-\"",
+            "--url \"http://127.0.0.1:40002/gateway/https://slack.com/api/users.list\"",
+        ])
+    );
+}
+
+#[test]
+fn concealed_invocation_whose_config_file_cannot_be_read_is_an_error() {
+    let sandbox = Sandbox::new("concealed-unreadable");
+    let missing = sandbox.dir.join("no-such-config");
+    let output = output(
+        sandbox
+            .router_with_fake_system_curl()
+            .arg("--config")
+            .arg(&missing),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("cannot read the config file"), "{stderr}");
+    assert!(output.stdout.is_empty(), "nothing should have been exec'd");
 }
