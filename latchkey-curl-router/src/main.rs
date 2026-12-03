@@ -21,8 +21,18 @@
 //! forwarded verbatim; see [`impersonate_args`]. The reply comes back as
 //! the server sent it, compressed the way Chrome asked for; the caller
 //! decodes it with its own `--compressed`.
+//!
+//! Latchkey keeps a request's arguments, which carry its credentials, out
+//! of the process list where it can: it writes them to a curl config file
+//! and runs us as `--config /dev/fd/3`. Such an invocation is routed by
+//! the arguments in that file, and the curl it is handed to gets them the
+//! same way; see [`Concealment`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{File, OpenOptions};
+use std::io::Write as _;
+use std::os::fd::IntoRawFd as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -157,6 +167,15 @@ const IMPERSONATE_STRIPPED_HEADERS: &[&str] = &[
     "Upgrade-Insecure-Requests",
     "Priority",
 ];
+
+/// The flags that tell curl to skip its own `.curlrc`. curl honors them
+/// only as its very first argument, so latchkey leaves one where it was
+/// and conceals the rest.
+const DISABLE_CURLRC_FLAGS: &[&str] = &["-q", "--disable"];
+
+/// The options we put in front of an invocation ourselves that take a
+/// parameter; see [`Concealment::options_with_parameter`].
+const OWN_OPTIONS_WITH_PARAMETER: &[&str] = &["-H", "--impersonate"];
 
 fn die(msg: impl AsRef<str>) -> ! {
     eprintln!("latchkey-curl-router: {}", msg.as_ref());
@@ -842,8 +861,204 @@ fn resolve_real_curl(self_exe: Option<&Path>) -> PathBuf {
     curl_on_path(self_exe).unwrap_or_else(|| die("no system curl found on $PATH"))
 }
 
+fn is_config_flag(token: &str) -> bool {
+    token == "-K" || token == "--config"
+}
+
+/// How an invocation's arguments reached us off the command line, and so
+/// how they go on to curl. Latchkey moves a request's arguments into a
+/// curl config file and runs `[-q] --config /dev/fd/3`, because a command
+/// line is readable by every process on the machine and the arguments
+/// carry credentials. We read the file back into the arguments it stands
+/// for, route by them like any others, and conceal what we hand on the
+/// same way.
+#[derive(Debug, PartialEq, Eq)]
+struct Concealment {
+    /// What stood in front of `--config` and must stay in front of ours.
+    leading_arguments: Vec<String>,
+    /// The spellings of the options that came with a parameter. A config
+    /// file gives an option and its parameter one line, so writing the
+    /// arguments back out takes knowing which of them are pairs. An
+    /// option either always takes a parameter or never does, so the
+    /// spellings the file itself paired, with the ones we add, say that
+    /// for every argument there is.
+    options_with_parameter: BTreeSet<String>,
+}
+
+impl Concealment {
+    /// The config file a concealed invocation names, with what stood in
+    /// front of it. `None` for any other invocation, whose arguments are
+    /// the command line itself: only the exact shape latchkey produces is
+    /// read this way, since an argument that merely looks like `--config`
+    /// can be another option's parameter.
+    fn config_path(arguments: &[String]) -> Option<(&[String], &str)> {
+        let leading_count = arguments
+            .first()
+            .is_some_and(|first| DISABLE_CURLRC_FLAGS.contains(&first.as_str()))
+            as usize;
+        match &arguments[leading_count..] {
+            [flag, path] if is_config_flag(flag) => Some((&arguments[..leading_count], path)),
+            _ => None,
+        }
+    }
+
+    /// The arguments a curl config file stands for, by curl's own reading
+    /// of one: an option a line, named with or without its dashes, then
+    /// its parameter if it has one, quoted or a bare word.
+    fn reveal(leading_arguments: &[String], config: &str) -> (Self, Vec<String>) {
+        let mut argv = Vec::new();
+        let mut options_with_parameter: BTreeSet<String> = OWN_OPTIONS_WITH_PARAMETER
+            .iter()
+            .map(|option| option.to_string())
+            .collect();
+        for line in config.lines() {
+            let line = line.trim_start_matches([' ', '\t']);
+            if line.is_empty() || line.starts_with(['#', '/', '*']) {
+                continue;
+            }
+            // `url = "..."` and `url: "..."` are for an option named
+            // without its dashes; one named with them ends at whitespace.
+            let is_dashed = line.starts_with('-');
+            let is_separator =
+                |c: char| c.is_ascii_whitespace() || (!is_dashed && (c == '=' || c == ':'));
+            let (name, rest) = line.split_at(line.find(is_separator).unwrap_or(line.len()));
+            let rest = rest.trim_start_matches(is_separator);
+            let parameter = match rest.strip_prefix('"') {
+                Some(quoted) => Some(unquote_config_parameter(quoted)),
+                None => rest
+                    .split_ascii_whitespace()
+                    .next()
+                    .map(|word| word.to_string()),
+            };
+            let option = if is_dashed {
+                name.to_string()
+            } else {
+                format!("--{name}")
+            };
+            if let Some(parameter) = parameter {
+                options_with_parameter.insert(option.clone());
+                argv.extend([option, parameter]);
+            } else {
+                argv.push(option);
+            }
+        }
+        let concealment = Self {
+            leading_arguments: leading_arguments.to_vec(),
+            options_with_parameter,
+        };
+        (concealment, argv)
+    }
+
+    /// `argv` as the content of a curl config file.
+    fn config(&self, argv: &[String]) -> String {
+        let mut config = String::new();
+        let mut it = argv.iter();
+        while let Some(argument) = it.next() {
+            let line = if self.options_with_parameter.contains(argument) {
+                match it.next() {
+                    Some(parameter) => format!("{argument} {}", quote_config_parameter(parameter)),
+                    None => argument.clone(),
+                }
+            } else if argument.starts_with('-') {
+                argument.clone()
+            } else {
+                format!("url = {}", quote_config_parameter(argument))
+            };
+            config.push_str(&line);
+            config.push('\n');
+        }
+        config
+    }
+
+    /// The command line that hands `argv` to curl in a config file of its
+    /// own. The file reaches curl as an inherited descriptor and has no
+    /// name by the time it has content, so no other process can open it
+    /// and nothing is left behind however curl ends.
+    fn conceal(&self, argv: &[String]) -> std::io::Result<Vec<String>> {
+        let path = std::env::temp_dir().join(format!(
+            "latchkey-curl-router-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |since_epoch| since_epoch.as_nanos())
+        ));
+        let mut writer = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        // A descriptor of its own for curl: where opening `/dev/fd/N`
+        // duplicates the descriptor (macOS), curl starts reading where it
+        // stands, which has to be the start.
+        let reader = File::open(&path);
+        std::fs::remove_file(&path)?;
+        let reader = reader?;
+        writer.write_all(self.config(argv).as_bytes())?;
+        drop(writer);
+        let descriptor = reader.into_raw_fd();
+        // SAFETY: `descriptor` is open and ours alone; the call changes
+        // only its flags. Rust opens every file close-on-exec, and this
+        // one is for the curl we exec.
+        if unsafe { libc::fcntl(descriptor, libc::F_SETFD, 0) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut arguments = self.leading_arguments.clone();
+        arguments.extend(["--config".to_string(), format!("/dev/fd/{descriptor}")]);
+        Ok(arguments)
+    }
+}
+
+/// A quoted config-file parameter, read from just past its opening quote
+/// to its closing one.
+fn unquote_config_parameter(quoted: &str) -> String {
+    let mut parameter = String::with_capacity(quoted.len());
+    let mut characters = quoted.chars();
+    while let Some(character) = characters.next() {
+        match character {
+            '"' => break,
+            '\\' => match characters.next() {
+                Some('t') => parameter.push('\t'),
+                Some('n') => parameter.push('\n'),
+                Some('r') => parameter.push('\r'),
+                Some('v') => parameter.push('\x0b'),
+                Some(escaped) => parameter.push(escaped),
+                None => break,
+            },
+            other => parameter.push(other),
+        }
+    }
+    parameter
+}
+
+fn quote_config_parameter(parameter: &str) -> String {
+    let mut quoted = String::with_capacity(parameter.len() + 2);
+    quoted.push('"');
+    for character in parameter.chars() {
+        match character {
+            '\\' => quoted.push_str("\\\\"),
+            '"' => quoted.push_str("\\\""),
+            '\t' => quoted.push_str("\\t"),
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\x0b' => quoted.push_str("\\v"),
+            other => quoted.push(other),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
 fn main() {
-    let mut argv: Vec<String> = std::env::args().skip(1).collect();
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let (concealment, mut argv) = match Concealment::config_path(&arguments) {
+        Some((leading_arguments, path)) => {
+            let config = std::fs::read_to_string(path)
+                .unwrap_or_else(|err| die(format!("cannot read the config file {path}: {err}")));
+            let (concealment, argv) = Concealment::reveal(leading_arguments, &config);
+            (Some(concealment), argv)
+        }
+        None => (None, arguments),
+    };
     let self_exe = std::env::current_exe()
         .ok()
         .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
@@ -867,6 +1082,12 @@ fn main() {
         }
         Route::SystemCurl => resolve_real_curl(self_exe.as_deref()),
     };
+
+    if let Some(concealment) = concealment {
+        argv = concealment
+            .conceal(&argv)
+            .unwrap_or_else(|err| die(format!("cannot write a config file for curl: {err}")));
+    }
 
     // `exec` replaces this process on success and only returns on error.
     let err = Command::new(&target).args(&argv).exec();
@@ -1910,5 +2131,144 @@ mod tests {
         assert_eq!(profile("X-Imbue-Impersonate: 1"), default);
         assert_eq!(profile("X-Imbue-Impersonate;"), default);
         assert_eq!(profile("X-Imbue-Impersonate:"), default);
+    }
+
+    /// Only the shape latchkey produces is a concealed invocation: the
+    /// config flag and its file, alone or behind the one flag curl wants
+    /// first.
+    #[test]
+    fn a_concealed_invocation_is_a_config_file_and_nothing_else() {
+        for (arguments, expected) in [
+            (argv(&["--config", "/dev/fd/3"]), Some((0, "/dev/fd/3"))),
+            (argv(&["-K", "/dev/fd/3"]), Some((0, "/dev/fd/3"))),
+            (
+                argv(&["-q", "--config", "/dev/fd/3"]),
+                Some((1, "/dev/fd/3")),
+            ),
+            (argv(&["--disable", "-K", "/tmp/c"]), Some((1, "/tmp/c"))),
+            (argv(&[]), None),
+            (argv(&["--config"]), None),
+            (argv(&["-q"]), None),
+            (argv(&["-sS", "--config", "/dev/fd/3"]), None),
+            (
+                argv(&["--config", "/dev/fd/3", "https://example.com/"]),
+                None,
+            ),
+            // The config flag as another option's parameter.
+            (argv(&["-d", "--config"]), None),
+        ] {
+            let found = Concealment::config_path(&arguments)
+                .map(|(leading_arguments, path)| (leading_arguments.len(), path));
+            assert_eq!(found, expected, "{arguments:?}");
+        }
+    }
+
+    /// What latchkey writes for the gateway's invocation: each option on
+    /// a line with its parameter quoted and escaped, the URL as `url =`.
+    #[test]
+    fn a_config_file_is_read_as_the_arguments_latchkey_wrote_it_for() {
+        let config = concat!(
+            "-sS\n",
+            "-D \"/tmp/headers\"\n",
+            "-XPOST\n",
+            "-H \"X-Latchkey-Matched-Service: slack\"\n",
+            "--header \"X-Imbue-Impersonate: 1\"\n",
+            "-d \"{\\\"text\\\": \\\"a\\tb\\nc \\\\ d\\\"}\"\n",
+            "-u \"\"\n",
+            "url = \"https://slack.com/api/chat.postMessage\"\n",
+        );
+        let (concealment, arguments) = Concealment::reveal(&argv(&["-q"]), config);
+        assert_eq!(
+            arguments,
+            argv(&[
+                "-sS",
+                "-D",
+                "/tmp/headers",
+                "-XPOST",
+                "-H",
+                "X-Latchkey-Matched-Service: slack",
+                "--header",
+                "X-Imbue-Impersonate: 1",
+                "-d",
+                "{\"text\": \"a\tb\nc \\ d\"}",
+                "-u",
+                "",
+                "--url",
+                "https://slack.com/api/chat.postMessage",
+            ])
+        );
+        assert_eq!(concealment.leading_arguments, argv(&["-q"]));
+        // The file reads back the same from what is written for curl.
+        let (_, read_back) = Concealment::reveal(&[], &concealment.config(&arguments));
+        assert_eq!(read_back, arguments);
+        // And the routing reads it like any command line.
+        assert_eq!(
+            header_value(&arguments, MATCHED_SERVICE_HEADER_NAME),
+            Some("slack")
+        );
+        assert!(has_header(&arguments, MARKER_HEADER_NAME));
+        assert_eq!(
+            request_url(&arguments),
+            Some("https://slack.com/api/chat.postMessage")
+        );
+    }
+
+    /// curl's other spellings of a config line: comments, an option named
+    /// without its dashes and set off by `=` or `:`, a parameter left
+    /// unquoted, indentation.
+    #[test]
+    fn a_config_file_is_read_the_way_curl_reads_one() {
+        let config = concat!(
+            "# a comment\n",
+            "\n",
+            "  silent\n",
+            "user-agent = \"agent \\\"1\\\"\"\n",
+            "max-time: 30\n",
+            "request=POST trailing words are not the parameter\r\n",
+            "\t--url https://example.com/a?b=c\n",
+        );
+        let (_, arguments) = Concealment::reveal(&[], config);
+        assert_eq!(
+            arguments,
+            argv(&[
+                "--silent",
+                "--user-agent",
+                "agent \"1\"",
+                "--max-time",
+                "30",
+                "--request",
+                "POST",
+                "--url",
+                "https://example.com/a?b=c",
+            ])
+        );
+    }
+
+    /// The arguments we add are written as the pairs they are, and a bare
+    /// URL as curl's `url`, whatever the file we read spelled out.
+    #[test]
+    fn rewritten_arguments_are_written_as_a_config_file() {
+        let (concealment, arguments) =
+            Concealment::reveal(&[], "-sS\nurl = \"https://example.com/\"\n");
+        let impersonated = impersonate_args(&arguments, "chrome150");
+        assert_eq!(
+            concealment.config(&impersonated),
+            "--impersonate \"chrome150\"\n-sS\n--url \"https://example.com/\"\n"
+        );
+        let proxied = rewrite_for_desktop_proxy(&arguments, &gateway_with_secrets()).unwrap();
+        assert_eq!(
+            concealment.config(&proxied),
+            concat!(
+                "-H \"X-Latchkey-Gateway-No-Credentials: 1\"\n",
+                "-H \"X-Latchkey-Gateway-Password: hunter2\"\n",
+                "-H \"X-Latchkey-Gateway-Permissions-Override: override.jwt\"\n",
+                "-sS\n",
+                "--url \"http://127.0.0.1:1988/gateway/https://example.com/\"\n",
+            )
+        );
+        assert_eq!(
+            concealment.config(&argv(&["-sS", "https://example.com/"])),
+            "-sS\nurl = \"https://example.com/\"\n"
+        );
     }
 }
