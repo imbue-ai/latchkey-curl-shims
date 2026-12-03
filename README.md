@@ -308,8 +308,9 @@ The pieces, in the order they run:
    `curl-impersonate/build.sh`: upstream's CMake build plus our flags.
    The musl legs run the same script inside an `alpine:3.21` container.
    Upstream's CMake fetches curl, BoringSSL, nghttp2, nghttp3, ngtcp2,
-   brotli, zstd and zlib by URL **with a pinned sha256 each**, so
-   nothing in the build is unpinned.
+   brotli, zstd, zlib and c-ares by URL **with a pinned sha256 each**.
+   The tools the build runs are pinned as far as they can be; see
+   "What the build runs with" below.
 3. The same job builds the router with cargo and stages both binaries,
    with the license notices of everything linked into the impersonator,
    as `latchkey-curl-shims-<triple>.tar.gz`. On a `v*` tag the tarballs are
@@ -325,8 +326,13 @@ tarball someone hands you can be checked against GitHub rather than
 trusted:
 
 ```sh
-gh attestation verify latchkey-curl-shims-aarch64-apple-darwin.tar.gz -R imbue-ai/latchkey-curl-shims
+gh attestation verify latchkey-curl-shims-aarch64-apple-darwin.tar.gz -R imbue-ai/latchkey-curl-shims \
+    --source-ref refs/tags/v0.8.1
 ```
+
+Always pass `--source-ref` with the tag you mean. Without it the command
+also accepts an attestation from a `workflow_dispatch` run of any
+branch, whose `release.yml` may not be the one on `main`.
 
 The same command works on an extracted `latchkey-curl-router` or
 `curl-impersonate`. The build job verifies its own attestations right
@@ -341,9 +347,11 @@ The six triples: `aarch64-apple-darwin`, `x86_64-apple-darwin`,
 tarballs are fully static and run on any Linux.
 
 `build.sh` runs by hand too (`build.sh <triple> <upstream checkout> <out
-dir>`; a mac leg takes about two minutes and needs cmake, ninja and go).
+dir>`; a mac leg takes about two minutes and needs cmake and ninja,
+which `curl-impersonate/install-build-tools.sh` installs at the pinned
+versions).
 
-Two build choices worth knowing about:
+Three build choices worth knowing about:
 
 - **IDN is off** (`-DUSE_LIBIDN2=OFF`). We never fetch an
   internationalized hostname, and libidn2 is LGPL, the one component in
@@ -355,29 +363,54 @@ Two build choices worth knowing about:
   runtime *before* the objects: fine for a shared libstdc++, fatal for
   a static one. Upstream builds its musl legs with zig, whose driver
   orders the runtime itself; we prefer the distro gcc and order it in
-  the wrapper.
+  the wrapper. Upstream's CMake does not pass our static link flags on
+  to its curl build, so `build.sh` also exports them as `LDFLAGS`, which
+  every sub-build's CMake reads.
+- **Names are resolved by c-ares** (from upstream v2.3.0; upstream has
+  no option to turn it off). c-ares reads the DNS servers from the
+  system's configuration and asks them itself rather than calling
+  `getaddrinfo`, and with ECH on it also asks for each host's HTTPS
+  record, as Chrome does. A name only the system resolver can answer
+  (mDNS, or a VPN's per-domain resolver on macOS) may not resolve.
 
 Linux binaries read the host's CA store (`/etc/ssl/certs`), the way the
 system curl does; `SSL_CERT_FILE` overrides it. macOS binaries use the
 system trust store through Apple's Security framework.
 
-**The musl legs are reproducible.** The `aarch64-unknown-linux-musl`
-binary of upstream v2.2.2, built on a GitHub arm64 runner, is
+**The musl legs are meant to be reproducible.** At upstream v2.2.2 the
+`aarch64-unknown-linux-musl` binary built on a GitHub arm64 runner was
 byte-for-byte identical to one built the same way in Docker on a Mac.
-So the pin is checkable by anyone, not only trusted:
+From v2.3.0 the binary also reports a version and a build date, which
+`build.sh` takes from `pin.env` and from the upstream commit's time
+(`SOURCE_DATE_EPOCH`) rather than from git and the clock, so the same
+should hold; it has not been checked again since. To check a release:
 
 ```sh
-git clone --depth 1 --branch v2.2.2 https://github.com/lexiforest/curl-impersonate.git upstream
-docker run --rm -v "$PWD:/work" -w /work -e UPSTREAM_COMMIT=<commit from pin.env> alpine:3.21 sh -c '
-    apk add --no-cache bash ninja cmake make patch linux-headers build-base perl go file tar >/dev/null
+. curl-impersonate/pin.env
+git clone --depth 1 --branch "$UPSTREAM_TAG" https://github.com/lexiforest/curl-impersonate.git upstream
+docker run --rm -v "$PWD:/work" -w /work -e UPSTREAM_COMMIT \
+    -e SOURCE_DATE_EPOCH="$(git -C upstream log -1 --format=%ct)" \
+    "$(grep -o 'alpine:3.21@sha256:[0-9a-f]*' .github/workflows/release.yml)" sh -c '
+    apk add --no-cache bash ninja cmake make patch linux-headers build-base perl file tar >/dev/null
     curl-impersonate/build.sh aarch64-unknown-linux-musl upstream out'
 sha256sum out/curl-impersonate-aarch64-unknown-linux-musl/curl-impersonate   # compare with the release's
 ```
 
-The Alpine image tag is what pins the compiler; a new `alpine:3.21`
-point release could move the bytes. The darwin and linux-gnu legs were
-not checked for this and are not expected to reproduce (Xcode and Ubuntu
-toolchains move with the runner image).
+### What the build runs with
+
+| piece | pinned by |
+|---|---|
+| upstream source and its dependencies | `pin.env` (tag and commit); upstream's `URL_HASH` per tarball |
+| Rust toolchain | `rust-toolchain.toml`; crates by `Cargo.lock`, built `--locked` |
+| GitHub Actions | commit SHA |
+| runner images | name and version (`ubuntu-24.04`, `macos-26`, `macos-15-intel`), never `-latest` |
+| CMake and ninja (darwin, linux-gnu) | version and sha256 in `curl-impersonate/install-build-tools.sh` |
+| the Alpine image (linux-musl) | the digest of its multi-platform index in `release.yml` |
+| C compilers, and what `apk` and `apt` install | **not pinned**: the runner image's Xcode or gcc, and whatever the distro's signed index serves that day |
+
+A new Alpine package or a runner image update can therefore move the
+bytes of a leg. The darwin and linux-gnu legs are not expected to
+reproduce for that reason.
 
 ## Bumping the upstream pin
 
@@ -390,7 +423,10 @@ When upstream tags a version with a newer `chromeNNN`:
    line by line: it is under a thousand lines, almost all in `ssl/`
    (extension order, GREASE, cipher lists), and anything under `crypto/`
    deserves a hard look. `curl.patch` is larger, but most of it is the
-   profile table in `lib/impersonate.c`.
+   profile table in `lib/impersonate.c`. Diff `CMakeLists.txt` too: a
+   dependency added there (c-ares in v2.3.0) needs its license copied
+   in `build.sh`, and a change to what it passes to curl's own build can
+   break the musl legs' static link.
 2. Edit `curl-impersonate/pin.env`: new `UPSTREAM_TAG` and
    `UPSTREAM_COMMIT`.
 3. Bump `DEFAULT_PROFILE` in `latchkey-curl-router/src/main.rs` if the point was a newer

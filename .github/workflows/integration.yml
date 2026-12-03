@@ -31,7 +31,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runs-on: ubuntu-latest
+          - runs-on: ubuntu-24.04
             triple: x86_64-unknown-linux-gnu
           - runs-on: macos-26
             triple: aarch64-apple-darwin
@@ -40,11 +40,11 @@ jobs:
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 24.23.0
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: integration/go.mod
+          go-version: 1.24.13
           cache: false
 
       - name: Install the latest latchkey
@@ -67,11 +67,13 @@ jobs:
         run: |
           set -euo pipefail
           tarball="latchkey-curl-shims-${TRIPLE}.tar.gz"
+          tag="$(gh release view --repo "${REPOSITORY}" --json tagName --jq .tagName)"
           mkdir -p "${RUNNER_TEMP}/release" "${RUNNER_TEMP}/shims"
           cd "${RUNNER_TEMP}/release"
-          gh release download --repo "${REPOSITORY}" --pattern "${tarball}"
+          gh release download "${tag}" --repo "${REPOSITORY}" --pattern "${tarball}"
           gh attestation verify "${tarball}" -R "${REPOSITORY}" \
-            --signer-workflow "${REPOSITORY}/.github/workflows/release.yml"
+            --signer-workflow "${REPOSITORY}/.github/workflows/release.yml" \
+            --source-ref "refs/tags/${tag}" --deny-self-hosted-runners
           tar xzf "${tarball}"
           cp "latchkey-curl-shims-${TRIPLE}/curl-impersonate" "${RUNNER_TEMP}/shims/"
           cp "${GITHUB_WORKSPACE}/latchkey-curl-router/target/release/latchkey-curl-router" "${RUNNER_TEMP}/shims/"
@@ -86,7 +88,7 @@ jobs:
   report:
     needs: test
     if: failure() && github.event_name == 'schedule'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       issues: write
     env:
