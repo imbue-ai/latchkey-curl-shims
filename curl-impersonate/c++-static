@@ -1,0 +1,8 @@
+#!/bin/sh
+# g++ for the fully-static musl builds: every executable it links is
+# static. Upstream links curl-impersonate with the C++ driver, since
+# libcurl holds C++ objects; see cc-static-cxx for why only executables.
+case " $* " in
+    *" -c "* | *" -E "* | *" -S "* | *" -M "* | *" -MM "* | *" -shared "*) exec g++ "$@" ;;
+    *) exec g++ -static -static-libstdc++ -static-libgcc "$@" ;;
+esac

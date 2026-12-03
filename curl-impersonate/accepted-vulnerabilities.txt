@@ -1,0 +1,27 @@
+# Known vulnerabilities in what the pinned curl-impersonate bundles that
+# scripts/check_upstream.py should not report, each with why and until
+# when. A line stops counting on its date, so the check reports it again
+# and someone decides afresh. Keep the reason specific enough that the
+# next reader can check it.
+#
+# <id>           <library> <until>    <reason>
+
+# False positives: OSV's GO-2025-3726 is for brotli's Go module, whose
+# versions are not the C library's. The C library fixed this in 1.0.8.
+CVE-2020-8927    brotli    2027-12-03 fixed in the C library in 1.0.8; OSV matches it through the Go module's entry
+CVE-2020-36846   brotli    2027-12-03 the copy of CVE-2020-8927 bundled in Perl's IO::Compress::Brotli; same fix
+
+# Not in the binary: the bug is in nghttpx, nghttp2's proxy server, which
+# the client library curl links does not contain.
+CVE-2026-58055   nghttp2   2027-06-03 nghttpx (the proxy server) only; curl links libnghttp2, not nghttpx
+
+# Reachable, accepted for now: upstream v2.3.3 still bundles nghttp2
+# 1.63.0, and the fix is in 1.68.1. A server can make the client stop
+# reading the connection (denial of service); it cannot read or write
+# memory it should not. Look again when upstream moves nghttp2.
+CVE-2026-27135   nghttp2   2027-03-03 denial of service against the client only; fixed in 1.68.1, which upstream does not bundle yet
+
+# Not reachable as we run it: the overflow is in qlog output, which ngtcp2
+# writes only when curl runs with --http3 and QLOGDIR set. The router adds
+# neither, and latchkey's callers do not pass them.
+CVE-2026-40170   ngtcp2    2027-03-03 qlog only: needs --http3 and QLOGDIR, which nothing we run sets

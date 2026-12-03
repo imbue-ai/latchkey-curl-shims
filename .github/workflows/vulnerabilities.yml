@@ -1,0 +1,114 @@
+# Known vulnerabilities in what a release ships, checked every day and on
+# every change to what is pinned:
+#
+# - upstream: scripts/check_upstream.py looks up every library the pinned
+#   curl-impersonate bundles in curl's vuln.json, NVD and OSV, and fails on
+#   one that curl-impersonate/accepted-vulnerabilities.txt does not accept.
+#   It also fails when upstream has had a newer release out for 30 days.
+# - router: cargo audit of latchkey-curl-router's Cargo.lock against the
+#   RustSec database.
+#
+# A failed daily run opens an issue, or comments on the one already open.
+# release.yml runs the upstream check too, and publishes nothing past it.
+name: vulnerabilities
+
+on:
+  schedule:
+    - cron: "41 5 * * *"
+  push:
+    branches: [main]
+    paths:
+      - curl-impersonate/pin.env
+      - curl-impersonate/accepted-vulnerabilities.txt
+      - scripts/check_upstream.py
+      - latchkey-curl-router/Cargo.lock
+      - .github/workflows/vulnerabilities.yml
+  pull_request:
+    paths:
+      - curl-impersonate/pin.env
+      - curl-impersonate/accepted-vulnerabilities.txt
+      - scripts/check_upstream.py
+      - latchkey-curl-router/Cargo.lock
+      - .github/workflows/vulnerabilities.yml
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  upstream:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      report: ${{ steps.check.outputs.report }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Check the pinned curl-impersonate
+        id: check
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          python3 -I scripts/check_upstream.py > report.md
+          status=$?
+          cat report.md
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+          {
+              echo "report<<REPORT_END"
+              if [[ ${status} -eq 2 ]]; then
+                  echo "The check could not read one of its sources; see the run's log."
+              else
+                  sed -n '/^Findings:/,$p' report.md
+              fi
+              echo "REPORT_END"
+          } >> "$GITHUB_OUTPUT"
+          exit "${status}"
+
+  router:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: latchkey-curl-router
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      # rustup reads rust-toolchain.toml and installs that toolchain on
+      # first use; cargo-audit is built from its own lockfile.
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --version 0.23.0 --locked
+
+      - name: Audit Cargo.lock
+        run: cargo audit --deny warnings
+
+  # A failed scheduled run notifies nobody, so it opens an issue, or
+  # comments on the one already open.
+  report:
+    needs: [upstream, router]
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      REPORT: ${{ needs.upstream.outputs.report }}
+    steps:
+      - run: |
+          set -euo pipefail
+          title="Known vulnerabilities in what the release ships"
+          body="$(printf 'The scheduled vulnerability check failed: %s\n\n%s\n\nFix by bumping the pin (README.md, "Bumping the upstream pin"), or, where the finding does not apply to us, add it with a reason and a date to curl-impersonate/accepted-vulnerabilities.txt.' "${RUN_URL}" "${REPORT}")"
+          number=$(gh issue list --state open --search "in:title \"${title}\"" --json number,title \
+            --jq "map(select(.title == \"${title}\")) | first | .number // empty")
+          if [ -n "${number}" ]; then
+              gh issue comment "${number}" --body "${body}"
+          else
+              gh issue create --title "${title}" --body "${body}"
+          fi

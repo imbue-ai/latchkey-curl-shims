@@ -29,8 +29,8 @@
 //! same way; see [`Concealment`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{File, OpenOptions};
-use std::io::Write as _;
+use std::fs::OpenOptions;
+use std::io::{Seek as _, SeekFrom, Write as _};
 use std::os::fd::IntoRawFd as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::process::CommandExt;
@@ -982,20 +982,20 @@ impl Concealment {
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .map_or(0, |since_epoch| since_epoch.as_nanos())
         ));
-        let mut writer = OpenOptions::new()
+        let mut file = OpenOptions::new()
+            .read(true)
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&path)?;
-        // A descriptor of its own for curl: where opening `/dev/fd/N`
-        // duplicates the descriptor (macOS), curl starts reading where it
-        // stands, which has to be the start.
-        let reader = File::open(&path);
         std::fs::remove_file(&path)?;
-        let reader = reader?;
-        writer.write_all(self.config(argv).as_bytes())?;
-        drop(writer);
-        let descriptor = reader.into_raw_fd();
+        // The name is never opened again: the temp dir may be shared, and a
+        // name opened twice can be swapped in between for someone else's
+        // file. Rewound, because where opening `/dev/fd/N` duplicates the
+        // descriptor (macOS) curl starts reading where it stands.
+        file.write_all(self.config(argv).as_bytes())?;
+        file.seek(SeekFrom::Start(0))?;
+        let descriptor = file.into_raw_fd();
         // SAFETY: `descriptor` is open and ours alone; the call changes
         // only its flags. Rust opens every file close-on-exec, and this
         // one is for the curl we exec.
