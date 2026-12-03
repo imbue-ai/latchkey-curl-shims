@@ -74,6 +74,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Read the pin
         id: pin
@@ -277,15 +279,32 @@ jobs:
           path: latchkey-curl-shims-${{ matrix.triple }}.tar.gz
           if-no-files-found: error
 
+  # The same check vulnerabilities.yml runs every day: a release is not
+  # published while what it ships has a known vulnerability that
+  # curl-impersonate/accepted-vulnerabilities.txt does not accept. An
+  # upstream release newer than the pin does not hold a release back.
+  vulnerabilities:
+    name: known vulnerabilities
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: python3 -I scripts/check_upstream.py --skip-release-check
+
   publish:
     name: publish release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, vulnerabilities]
     runs-on: ubuntu-24.04
     permissions:
       contents: write  # gh release create
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Read the pin
         id: pin

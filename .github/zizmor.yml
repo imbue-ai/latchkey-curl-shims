@@ -1,0 +1,7 @@
+# What zizmor (ci.yml's workflows job) lets through, each with why.
+rules:
+  adhoc-packages:
+    ignore:
+      # Installs latchkey@latest on purpose: catching a new latchkey
+      # release that breaks the router is what that test is for.
+      - integration.yml

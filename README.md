@@ -252,11 +252,18 @@ curl-impersonate/
   pin.env              the upstream tag and commit we build
   build.sh             upstream's CMake build plus our flags
   cc-static-cxx        the C compiler wrapper the musl legs need
+  install-build-tools.sh  the pinned CMake and ninja for the darwin and linux-gnu legs
+  accepted-vulnerabilities.txt  known vulnerabilities the check lets through, each with why and until when
+scripts/
+  check_upstream.py    known vulnerabilities in what the pinned upstream bundles
 integration/           real latchkey through the router, a Go test
-.github/workflows/
-  ci.yml               fmt, clippy, test on every push and PR
-  integration.yml      the integration test, on every push and PR and daily
-  release.yml          builds both binaries for six triples; publishes on a v* tag
+.github/
+  zizmor.yml           what the workflow audit lets through, each with why
+  workflows/
+    ci.yml             fmt, clippy, test, and a zizmor audit of the workflows, on every push and PR
+    integration.yml    the integration test, on every push and PR and daily
+    vulnerabilities.yml  the vulnerability checks, daily and on every change to a pin
+    release.yml        builds both binaries for six triples; publishes on a v* tag
 ```
 
 ```sh
@@ -411,6 +418,32 @@ sha256sum out/curl-impersonate-aarch64-unknown-linux-musl/curl-impersonate   # c
 A new Alpine package or a runner image update can therefore move the
 bytes of a leg. The darwin and linux-gnu legs are not expected to
 reproduce for that reason.
+
+## Known vulnerabilities
+
+`vulnerabilities.yml` runs two checks every day, and on any change to
+`pin.env`, `Cargo.lock` or the list below:
+
+1. `scripts/check_upstream.py` reads the version of every library the
+   pinned curl-impersonate fetches (curl, brotli, nghttp2, ngtcp2,
+   nghttp3, zlib, zstd, c-ares) from upstream's `CMakeLists.txt` at the
+   pinned commit, and looks each one up in curl's own `vuln.json`, in
+   NVD by CPE product and in OSV by repository. It fails on any
+   vulnerability one of them reports that
+   `curl-impersonate/accepted-vulnerabilities.txt` does not accept, on
+   an upstream release newer than the pin that has been out for 30
+   days, and on any source it could not read. BoringSSL has no releases
+   to look up and is not checked.
+2. `cargo audit` checks the router's `Cargo.lock` against RustSec.
+
+A failed daily run opens an issue. `release.yml` runs the first check
+before it publishes, so no release ships a vulnerability nobody has
+accepted. To run it by hand: `python3 -I scripts/check_upstream.py
+--skip-release-check`.
+
+Each accepted line names the vulnerability, the library, a date and why
+it does not apply or is tolerated for now. On its date the line stops
+counting and the check fails again, so the decision is made afresh.
 
 ## Bumping the upstream pin
 
