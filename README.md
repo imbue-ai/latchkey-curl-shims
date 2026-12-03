@@ -364,15 +364,16 @@ Three build choices worth knowing about:
   internationalized hostname, and libidn2 is LGPL, the one component in
   upstream's own Linux builds that would have kept an MIT release from
   being clean.
-- **The musl legs use a wrapper C compiler**,
-  `curl-impersonate/cc-static-cxx`, which appends `-lstdc++` to link
-  lines. BoringSSL is C++, curl is C, and upstream's CMake puts the C++
-  runtime *before* the objects: fine for a shared libstdc++, fatal for
-  a static one. Upstream builds its musl legs with zig, whose driver
-  orders the runtime itself; we prefer the distro gcc and order it in
-  the wrapper. Upstream's CMake does not pass our static link flags on
-  to its curl build, so `build.sh` also exports them as `LDFLAGS`, which
-  every sub-build's CMake reads.
+- **The musl legs use wrapper compilers**, `curl-impersonate/cc-static-cxx`
+  and `c++-static`, which make every executable link static. Upstream's
+  CMake hands its sub-builds the compilers but no linker flags, so the
+  wrappers are what make curl's link static. They leave `-shared` links
+  alone: upstream also builds a shared libcurl, and `-static` on a
+  shared link fails on x86_64. The C wrapper also appends `-lstdc++`:
+  BoringSSL is C++, curl is C, and upstream's CMake puts the C++ runtime
+  *before* the objects, which is fine for a shared libstdc++ and fatal
+  for a static one. Upstream builds its musl legs with zig, whose driver
+  orders the runtime itself; we prefer the distro gcc.
 - **Names are resolved by c-ares** (from upstream v2.3.0; upstream has
   no option to turn it off). c-ares reads the DNS servers from the
   system's configuration and asks them itself rather than calling

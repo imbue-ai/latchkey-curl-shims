@@ -40,13 +40,11 @@ case "${triple}" in
         ;;
     *-linux-musl)
         args+=("${linux_ca_flags[@]}")
-        args+=(-DCMAKE_EXE_LINKER_FLAGS="-static -static-libstdc++ -static-libgcc")
-        # Upstream does not hand CMAKE_EXE_LINKER_FLAGS on to its curl
-        # build, but every sub-build's CMake reads LDFLAGS from the
-        # environment, so this is what makes the curl link static.
-        export LDFLAGS="-static -static-libstdc++ -static-libgcc"
-        # See cc-static-cxx for why the C compiler is a wrapper.
-        args+=(-DCMAKE_C_COMPILER="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/cc-static-cxx")
+        # Upstream hands no linker flags on to its sub-builds, but it does
+        # hand on the compilers, so the wrappers make every executable
+        # link static, curl's included; see cc-static-cxx.
+        here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+        args+=(-DCMAKE_C_COMPILER="${here}/cc-static-cxx" -DCMAKE_CXX_COMPILER="${here}/c++-static")
         ;;
     *)
         echo "build.sh: unknown triple ${triple}" >&2
