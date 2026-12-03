@@ -232,8 +232,10 @@ curl-impersonate/
   pin.env              the upstream tag and commit we build
   build.sh             upstream's CMake build plus our flags
   cc-static-cxx        the C compiler wrapper the musl legs need
+integration/           real latchkey through the router, a Go test
 .github/workflows/
   ci.yml               fmt, clippy, test on every push and PR
+  integration.yml      the integration test, on every push and PR and daily
   release.yml          builds both binaries for six triples; publishes on a v* tag
 ```
 
@@ -241,6 +243,31 @@ curl-impersonate/
 cd latchkey-curl-router
 cargo test                     # the router's unit and exec tests
 cargo build --release          # target/release/latchkey-curl-router
+```
+
+### The integration test
+
+`integration/` runs the latchkey you give it with `LATCHKEY_CURL` set to
+the router, against a local HTTPS server that replies with the headers
+and TLS ClientHello it received. A request marked with
+`X-Imbue-Impersonate` must arrive with the ClientHello that
+`curl-impersonate --impersonate chrome150` sends when run directly, and
+with Chrome's `User-Agent` and `sec-ch-ua`. An unmarked one must arrive
+with the system curl's ClientHello. Neither may carry
+`X-Imbue-Impersonate` or `X-Latchkey-Matched-Service`, and both must
+carry the credential latchkey stored.
+
+`integration.yml` runs it with `latchkey@latest` from npm on every push
+and PR, and every day, so a latchkey release that changes how it invokes
+curl fails it without anyone updating a version here. A failed daily run
+opens an issue. To run it locally:
+
+```sh
+mkdir /tmp/shims
+cp latchkey-curl-router/target/release/latchkey-curl-router /tmp/shims/
+cp <a release's curl-impersonate> /tmp/shims/
+cd integration
+SHIMS_DIR=/tmp/shims LATCHKEY=$(command -v latchkey) go test -v ./...
 ```
 
 ## Where the impersonating curl comes from
