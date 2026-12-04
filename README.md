@@ -413,12 +413,15 @@ sha256sum out/curl-impersonate-aarch64-unknown-linux-musl/curl-impersonate   # c
 | GitHub Actions | commit SHA |
 | runner images | name and version (`ubuntu-24.04`, `macos-26`, `macos-15-intel`), never `-latest` |
 | CMake and ninja (darwin, linux-gnu) | version and sha256 in `curl-impersonate/install-build-tools.sh` |
-| the Alpine image (linux-musl) | the digest of its multi-platform index in `release.yml` |
-| C compilers, and what `apk` and `apt` install | **not pinned**: the runner image's Xcode or gcc, and whatever the distro's signed index serves that day |
+| the container images (linux-gnu, linux-musl) | `ubuntu:24.04` and `alpine:3.21`, each by the digest of its multi-platform index in `release.yml` |
+| C compiler, linux-gnu | gcc and the rest of build-essential from one snapshot of Ubuntu's archive, the stamp in `curl-impersonate/install-ubuntu-packages.sh` |
+| C compiler, darwin | `XCODE_VERSION` in `release.yml`, an Xcode both macOS runner images carry; the deployment target is macOS 11.0 |
+| C compiler and packages, linux-musl | **not pinned**: whatever Alpine 3.21's signed index serves that day. Alpine keeps no snapshots, and a stable branch keeps only the newest build of each package |
+| the router's linker | **not pinned**: the runner image's, on the host |
 
-A new Alpine package or a runner image update can therefore move the
-bytes of a leg. The darwin and linux-gnu legs are not expected to
-reproduce for that reason.
+A new Alpine package can therefore move the bytes of a musl leg. When
+GitHub drops the pinned Xcode from an image, the darwin legs fail and
+say which Xcodes the image has.
 
 ## Known vulnerabilities
 

@@ -14,18 +14,25 @@
 # Building here closes that gap: every byte we ship traces to the commit
 # in curl-impersonate/pin.env and a run whose log is ours. See README.md.
 #
-# The linux-musl legs build curl-impersonate inside an `alpine:3.21`
-# container, pinned by the digest of its multi-platform index, via
-# `docker run`, so the C compiler is a distro package rather than a
-# fetched cross toolchain. The darwin and linux-gnu legs build with the
-# CMake and ninja curl-impersonate/install-build-tools.sh pins by sha256,
-# and the runner image's C compiler. What is still not pinned: that
-# compiler, and the packages apk and apt install, which are whatever the
-# distro's signed index serves that day. `docker run` rather than the
-# job-level `container:` because GitHub cannot run its JavaScript actions
-# (checkout, upload-artifact) inside an Alpine container on an arm64
-# runner. The router is built on the host with rustup's musl target,
-# which ships its own static libc.
+# Every leg builds curl-impersonate with a pinned C compiler:
+# - linux-gnu: inside an `ubuntu:24.04` container pinned by digest, with
+#   gcc and the rest of build-essential installed from one snapshot of
+#   Ubuntu's archive (curl-impersonate/install-ubuntu-packages.sh). A
+#   container, because the runner already has a newer gcc installed and
+#   apt never downgrades.
+# - linux-musl: inside an `alpine:3.21` container pinned by digest. The
+#   packages apk installs are whatever Alpine 3.21's signed index serves
+#   that day: Alpine keeps no snapshots, and a stable branch keeps only
+#   the newest build of each package, so a version pin would break at its
+#   next fix.
+# - darwin: the Xcode named in XCODE_VERSION below, which both macOS
+#   runner images carry.
+# The darwin and linux-gnu legs use the CMake and ninja
+# curl-impersonate/install-build-tools.sh pins by sha256. `docker run`
+# rather than the job-level `container:` because GitHub cannot run its
+# JavaScript actions (checkout, upload-artifact) inside an Alpine
+# container on an arm64 runner. The router is built on the host, with the
+# runner's linker; rustup's musl target ships its own static libc.
 #
 # Every tarball, and the two binaries inside it, gets a build provenance
 # attestation: a SLSA statement signed through Sigstore with the job's
@@ -95,21 +102,38 @@ jobs:
               exit 1
           fi
 
-      # No Go: BoringSSL needs it only for its tests and its FIPS build,
-      # and upstream builds it with neither.
-      - name: Install build tools (ubuntu)
-        if: startsWith(matrix.runs-on, 'ubuntu') && endsWith(matrix.triple, '-gnu')
+      # DEVELOPER_DIR picks the Xcode every compiler and linker call goes
+      # through, xcrun's and rustc's included. MACOSX_DEPLOYMENT_TARGET is
+      # the oldest macOS the binaries run on; without it the router's
+      # comes from rustc's default and can move with the toolchain.
+      - name: Select the pinned Xcode
+        if: endsWith(matrix.triple, '-apple-darwin')
+        env:
+          XCODE_VERSION: "26.3"
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential perl patch file unzip
+          set -euo pipefail
+          developer_dir="/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          if [[ ! -d "${developer_dir}" ]]; then
+              echo "ERROR: this runner image has no Xcode ${XCODE_VERSION}; it has:" >&2
+              ls -d /Applications/Xcode_*.app >&2
+              exit 1
+          fi
+          echo "DEVELOPER_DIR=${developer_dir}" >> "$GITHUB_ENV"
+          echo "MACOSX_DEPLOYMENT_TARGET=11.0" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="${developer_dir}" xcrun clang --version
 
+      # No Go: BoringSSL needs it only for its tests and its FIPS build,
+      # and upstream builds it with neither. The linux-gnu legs run these
+      # inside their container (below), so they are on its PATH there too.
       - name: Install the pinned CMake and ninja
         if: ${{ !endsWith(matrix.triple, '-musl') }}
         env:
           TRIPLE: ${{ matrix.triple }}
         run: |
           set -euo pipefail
-          curl-impersonate/install-build-tools.sh "${TRIPLE}" "${RUNNER_TEMP}/build-tools" >> "$GITHUB_PATH"
+          tools="$(curl-impersonate/install-build-tools.sh "${TRIPLE}" "${RUNNER_TEMP}/build-tools")"
+          echo "${tools}" >> "$GITHUB_PATH"
+          echo "BUILD_TOOLS_PATH=$(paste -sd: <<< "${tools}")" >> "$GITHUB_ENV"
 
       # rustup reads latchkey-curl-router/rust-toolchain.toml; the musl
       # legs also need the cross target, whose std ships a self-contained
@@ -172,6 +196,17 @@ jobs:
                           set -e
                           apk add --no-cache bash ninja cmake make patch linux-headers build-base perl file tar >/dev/null
                           curl-impersonate/build.sh "$0" upstream out
+                      ' "${TRIPLE}"
+                  ;;
+              *-linux-gnu)
+                  docker run --rm -v "${PWD}:/work" -w /work \
+                      -v "${RUNNER_TEMP}/build-tools:${RUNNER_TEMP}/build-tools:ro" \
+                      -v /etc/ssl/certs/ca-certificates.crt:/run/host-ca.crt:ro \
+                      -e UPSTREAM_COMMIT -e BUILD_URL -e SOURCE_DATE_EPOCH -e BUILD_TOOLS_PATH \
+                      ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391 bash -c '
+                          set -euo pipefail
+                          curl-impersonate/install-ubuntu-packages.sh /run/host-ca.crt
+                          PATH="${BUILD_TOOLS_PATH}:${PATH}" curl-impersonate/build.sh "$0" upstream out
                       ' "${TRIPLE}"
                   ;;
               *)
