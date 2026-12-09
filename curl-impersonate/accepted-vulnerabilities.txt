@@ -25,3 +25,39 @@ CVE-2026-27135   nghttp2   2027-03-03 denial of service against the client only;
 # writes only when curl runs with --http3 and QLOGDIR set. The router adds
 # neither, and latchkey's callers do not pass them.
 CVE-2026-40170   ngtcp2    2027-03-03 qlog only: needs --http3 and QLOGDIR, which nothing we run sets
+
+# curl 8.24.0 (2026-12-09) fixes all of the curl entries below; upstream
+# v2.3.3 and v2.4.2 both bundle 8.23.0. Dated a week out on purpose: by
+# then upstream should bundle 8.24.0 and these stop matching (delete them
+# with the pin bump); if not, the check fails again and someone looks.
+#
+# Not in the binary: upstream builds curl on BoringSSL through curl's
+# OpenSSL backend, with libssh2 off and no GnuTLS, wolfSSL or Schannel.
+# The Windows build too: BoringSSL with the native CA store, not Schannel.
+CVE-2026-111482  curl      2026-12-16 libssh2 only; upstream sets CURL_USE_LIBSSH2=OFF
+CVE-2026-124334  curl      2026-12-16 SCP through libssh2 only; upstream sets CURL_USE_LIBSSH2=OFF
+CVE-2026-111483  curl      2026-12-16 GnuTLS only; not built
+CVE-2026-111953  curl      2026-12-16 GnuTLS with SecTrust only; not built
+CVE-2026-115528  curl      2026-12-16 wolfSSL only; not built
+CVE-2026-115529  curl      2026-12-16 Schannel only; the Windows build uses BoringSSL
+CVE-2026-124332  curl      2026-12-16 Schannel only; the Windows build uses BoringSSL
+CVE-2026-124335  curl      2026-12-16 Schannel only; the Windows build uses BoringSSL
+CVE-2026-111878  curl      2026-12-16 OpenSSL 3 providers only; BoringSSL reports 1.1.1, so curl does not define OPENSSL_HAS_PROVIDERS
+CVE-2026-111952  curl      2026-12-16 OpenSSL 3 providers only; BoringSSL reports 1.1.1, so curl does not define OPENSSL_HAS_PROVIDERS
+
+# The libcurl API only: the advisory says the curl tool, which is all we
+# ship, is not affected.
+CVE-2026-111480  curl      2026-12-16 curl_easy_pause from inside a write callback; libcurl API only
+CVE-2026-125700  curl      2026-12-16 SMTP or IMAP MIME then curl_easy_duphandle; libcurl API only
+
+# Needs options the router does not add and latchkey's callers do not pass.
+CVE-2026-111951  curl      2026-12-16 needs -O -J
+CVE-2026-111481  curl      2026-12-16 needs a cookie jar file (-c or -b with a file); latchkey sends cookies as a Cookie header
+CVE-2026-124333  curl      2026-12-16 needs --tls-earlydata together with --pinnedpubkey
+CVE-2026-125701  curl      2026-12-16 needs an HTTP/2 proxy (--proxy-http2) and HTTP/3 to the origin; the router reaches a desktop by rewriting the URL, not with --proxy
+CVE-2026-111484  curl      2026-12-16 macOS SecTrust with --cert-status only; the impersonation profiles ask for a staple (CURLOPT_TLS_STATUS_REQUEST) but never verify one
+
+# Needs several transfers in one curl process; latchkey runs one request
+# per process.
+CVE-2026-111950  curl      2026-12-16 a TLS session reused for another scheme on the same host and port within one process
+CVE-2026-111954  curl      2026-12-16 an upload whose redirect fails, then a non-HTTP transfer on the same handle
