@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! End-to-end check of the router's exec path, which the unit tests
 //! cannot reach: a marked invocation execs the `curl-impersonate`
 //! sibling with the impersonation flags in front and our headers

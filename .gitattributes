@@ -1,0 +1,7 @@
+# The release's Windows leg runs these in Git Bash, which rejects a
+# carriage return, and reads pin.env's values verbatim: keep them LF
+# whatever core.autocrlf the checkout has.
+*.sh text eol=lf
+*.env text eol=lf
+curl-impersonate/cc-static-cxx text eol=lf
+curl-impersonate/c++-static text eol=lf

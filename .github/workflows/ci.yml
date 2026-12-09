@@ -14,6 +14,7 @@ permissions:
 defaults:
   run:
     working-directory: latchkey-curl-router
+    shell: bash
 
 jobs:
   test:
@@ -22,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runs-on: [ubuntu-24.04, macos-26]
+        runs-on: [ubuntu-24.04, macos-26, windows-2022]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:

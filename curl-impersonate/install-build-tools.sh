@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 # Install the CMake and ninja the darwin and linux-gnu release legs build
 # with, at pinned versions, each archive checked against a pinned sha256
-# before it is unpacked. Prints the directory to put on PATH.
+# before it is unpacked. Prints the directories to put on PATH.
+#
+# The Windows leg gets only NASM here, which BoringSSL's assembly needs:
+# upstream's win/build.bat, which that leg runs, calls Visual Studio's
+# vcvars, and vcvars puts Visual Studio's own CMake and ninja first on
+# PATH whatever is there before it. NASM publishes no sums either, so its
+# sum is of the release asset as downloaded when the pin was set.
 #
 #   install-build-tools.sh <triple> <dest-dir>
 #
@@ -21,6 +27,32 @@ dest="$2"
 
 cmake_version=3.31.12
 ninja_version=1.13.2
+nasm_version=2.16.03
+
+sha256_check() {
+    if command -v sha256sum >/dev/null; then
+        sha256sum -c - >&2
+    else
+        shasum -a 256 -c - >&2
+    fi
+}
+
+fetch() {
+    local url="$1" file="$2" sha256="$3"
+    curl -fsSL --retry 3 --proto '=https' -o "${file}" "${url}"
+    echo "${sha256}  ${file}" | sha256_check
+}
+
+if [[ "${triple}" == x86_64-pc-windows-msvc ]]; then
+    nasm_asset="nasm-${nasm_version}-win64.zip"
+    mkdir -p "${dest}"
+    cd "${dest}"
+    fetch "https://www.nasm.us/pub/nasm/releasebuilds/${nasm_version}/win64/${nasm_asset}" \
+        "${nasm_asset}" 3ee4782247bcb874378d02f7eab4e294a84d3d15f3f6ee2de2f47a46aa7226e6
+    unzip -o -q "${nasm_asset}"
+    echo "${dest}/nasm-${nasm_version}"
+    exit 0
+fi
 
 case "${triple}" in
     *-apple-darwin)
@@ -49,12 +81,6 @@ case "${triple}" in
         exit 1
         ;;
 esac
-
-fetch() {
-    local url="$1" file="$2" sha256="$3"
-    curl -fsSL --retry 3 --proto '=https' -o "${file}" "${url}"
-    echo "${sha256}  ${file}" | shasum -a 256 -c - >&2
-}
 
 mkdir -p "${dest}/bin"
 cd "${dest}"

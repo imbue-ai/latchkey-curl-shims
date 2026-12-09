@@ -2,8 +2,10 @@
 # Build upstream curl-impersonate for one triple and stage the binary
 # with the license notices it must travel with. Run by
 # .github/workflows/release.yml, on the runner for the darwin and
-# linux-gnu legs and inside an `alpine:3.21` container for the
-# linux-musl legs, and runnable by hand the same way (README.md).
+# windows legs, in an `ubuntu:24.04` container for the linux-gnu legs
+# and in an `alpine:3.21` container for the linux-musl legs, and
+# runnable by hand the same way (README.md). On Windows it runs in Git
+# Bash and builds with upstream's own win/build.bat.
 #
 #   build.sh <triple> <upstream-checkout> <out-dir>
 #
@@ -38,6 +40,12 @@ case "${triple}" in
     *-linux-gnu)
         args+=("${linux_ca_flags[@]}")
         ;;
+    *-pc-windows-msvc)
+        # Upstream's Windows build, which its own CI runs: clang-cl from
+        # the newest Visual Studio, the static C runtime, and curl
+        # trusting the Windows certificate store. Into ${upstream}/build,
+        # as below.
+        ;;
     *-linux-musl)
         args+=("${linux_ca_flags[@]}")
         # Upstream hands no linker flags on to its sub-builds, but it does
@@ -55,15 +63,27 @@ esac
 # Every upstream source tarball (curl, BoringSSL, nghttp2/3, ngtcp2,
 # brotli, zstd, zlib, c-ares) is fetched by upstream's CMakeLists.txt with a
 # URL_HASH, so a moved tarball fails here.
-cmake -S "${upstream}" -B "${upstream}/build" "${args[@]}"
-cmake --build "${upstream}/build" --parallel
-
-bin="${upstream}/build/deps/build/curl/src/curl-impersonate"
+exe=""
+if [[ "${triple}" == *-windows-* ]]; then
+    exe=.exe
+fi
+bin="${upstream}/build/deps/build/curl/src/curl-impersonate${exe}"
 case "${triple}" in
-    *-apple-darwin) strip -x "${bin}" ;;
-    *) strip "${bin}" ;;
+    *-pc-windows-msvc)
+        # MSYS_NO_PATHCONV keeps Git Bash from reading `/d` and `/c` as
+        # paths. The binary has no symbols to strip: they are in a .pdb.
+        (cd "${upstream}" && MSYS_NO_PATHCONV=1 cmd.exe /d /c 'win\build.bat vcvars64')
+        ;;
+    *)
+        cmake -S "${upstream}" -B "${upstream}/build" "${args[@]}"
+        cmake --build "${upstream}/build" --parallel
+        case "${triple}" in
+            *-apple-darwin) strip -x "${bin}" ;;
+            *) strip "${bin}" ;;
+        esac
+        file "${bin}"
+        ;;
 esac
-file "${bin}"
 "${bin}" --version
 
 if [[ "${triple}" == *-linux-musl ]] && file "${bin}" | grep -q 'dynamically linked'; then
@@ -77,7 +97,7 @@ commit="${UPSTREAM_COMMIT:-$(git -C "${upstream}" rev-parse HEAD)}"
 stage="${out}/curl-impersonate-${triple}"
 rm -rf "${stage}"
 mkdir -p "${stage}"
-cp "${bin}" "${stage}/curl-impersonate"
+cp "${bin}" "${stage}/curl-impersonate${exe}"
 deps="${upstream}/build/deps/src"
 cp "${upstream}/LICENSE" "${stage}/LICENSE-curl-impersonate"
 cp "${deps}/curl/COPYING" "${stage}/LICENSE-curl"
