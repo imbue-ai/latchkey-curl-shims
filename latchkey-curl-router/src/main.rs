@@ -27,12 +27,21 @@
 //! and runs us as `--config /dev/fd/3`. Such an invocation is routed by
 //! the arguments in that file, and the curl it is handed to gets them the
 //! same way; see [`Concealment`].
+//!
+//! On Windows nothing is exec'd, since Windows cannot replace a running
+//! process: the curl is started as a child in a job that ends it if we
+//! go, and its exit code becomes ours. See [`run`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
-use std::io::{Seek as _, SeekFrom, Write as _};
+use std::io::Write as _;
+#[cfg(unix)]
+use std::io::{Seek as _, SeekFrom};
+#[cfg(unix)]
 use std::os::fd::IntoRawFd as _;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -793,8 +802,13 @@ fn sibling_of_exe(names: &[&str]) -> Option<PathBuf> {
     let dir = exe.parent()?;
     names
         .iter()
-        .map(|n| dir.join(n))
+        .map(|n| dir.join(executable_name(n)))
         .find(|candidate| candidate.is_file())
+}
+
+/// `name` as an executable's file name here: `curl.exe` on Windows.
+fn executable_name(name: &str) -> String {
+    format!("{name}{}", std::env::consts::EXE_SUFFIX)
 }
 
 fn resolve_impersonator() -> PathBuf {
@@ -844,7 +858,7 @@ fn impersonation_profile(marker_value: Option<&str>) -> String {
 fn curl_on_path(self_exe: Option<&Path>) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path) {
-        let candidate = dir.join("curl");
+        let candidate = dir.join(executable_name("curl"));
         if !candidate.is_file() {
             continue;
         }
@@ -974,14 +988,9 @@ impl Concealment {
     /// own. The file reaches curl as an inherited descriptor and has no
     /// name by the time it has content, so no other process can open it
     /// and nothing is left behind however curl ends.
-    fn conceal(&self, argv: &[String]) -> std::io::Result<Vec<String>> {
-        let path = std::env::temp_dir().join(format!(
-            "latchkey-curl-router-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map_or(0, |since_epoch| since_epoch.as_nanos())
-        ));
+    #[cfg(unix)]
+    fn conceal(&self, argv: &[String]) -> std::io::Result<Concealed> {
+        let path = config_file_path();
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -1004,7 +1013,64 @@ impl Concealment {
         }
         let mut arguments = self.leading_arguments.clone();
         arguments.extend(["--config".to_string(), format!("/dev/fd/{descriptor}")]);
-        Ok(arguments)
+        Ok(Concealed { arguments })
+    }
+
+    /// The command line that hands `argv` to curl in a config file of its
+    /// own. A Windows process inherits no descriptor it can open by path,
+    /// so curl gets the file by name, in the user's own temporary
+    /// directory, which other users cannot read; it is removed once curl
+    /// has exited. Latchkey itself conceals nothing on Windows, so this
+    /// runs only for a caller that hands us a config file of its own.
+    #[cfg(windows)]
+    fn conceal(&self, argv: &[String]) -> std::io::Result<Concealed> {
+        let path = config_file_path();
+        let mut handle = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        let file = RemovedOnDrop(path);
+        handle.write_all(self.config(argv).as_bytes())?;
+        drop(handle);
+        let mut arguments = self.leading_arguments.clone();
+        arguments.extend([
+            "--config".to_string(),
+            file.0.to_string_lossy().into_owned(),
+        ]);
+        Ok(Concealed {
+            arguments,
+            _file: file,
+        })
+    }
+}
+
+/// A fresh name for one invocation's config file, in the temp directory.
+fn config_file_path() -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "latchkey-curl-router-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since_epoch| since_epoch.as_nanos())
+    ))
+}
+
+/// The command line a concealed invocation hands curl, and on Windows the
+/// file it names, which must outlive curl.
+struct Concealed {
+    arguments: Vec<String>,
+    #[cfg(windows)]
+    _file: RemovedOnDrop,
+}
+
+/// A file removed when this is dropped.
+#[cfg(windows)]
+struct RemovedOnDrop(PathBuf);
+
+#[cfg(windows)]
+impl Drop for RemovedOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -1083,15 +1149,83 @@ fn main() {
         Route::SystemCurl => resolve_real_curl(self_exe.as_deref()),
     };
 
-    if let Some(concealment) = concealment {
-        argv = concealment
+    let concealed = concealment.map(|concealment| {
+        concealment
             .conceal(&argv)
-            .unwrap_or_else(|err| die(format!("cannot write a config file for curl: {err}")));
+            .unwrap_or_else(|err| die(format!("cannot write a config file for curl: {err}")))
+    });
+    if let Some(concealed) = &concealed {
+        argv = concealed.arguments.clone();
     }
+    run(&target, &argv, concealed)
+}
 
-    // `exec` replaces this process on success and only returns on error.
-    let err = Command::new(&target).args(&argv).exec();
+/// Hands the invocation to `target`. `exec` replaces this process on
+/// success and only returns on error.
+#[cfg(unix)]
+fn run(target: &Path, argv: &[String], _concealed: Option<Concealed>) -> ! {
+    let err = Command::new(target).args(argv).exec();
     die(format!("failed to exec {}: {err}", target.display()));
+}
+
+/// Hands the invocation to `target`, started as a child with our stdin,
+/// stdout and stderr, and exits with its exit code. We first put
+/// ourselves in a job that ends every process in it when its last handle
+/// closes, which happens when we exit however we go, so a curl whose
+/// caller killed us does not run on holding the caller's pipes. The
+/// child inherits the job.
+#[cfg(windows)]
+fn run(target: &Path, argv: &[String], concealed: Option<Concealed>) -> ! {
+    if let Err(err) = windows_job::hold_children() {
+        warn(format!(
+            "cannot put curl in a job that ends with us; if we are killed it runs on: {err}"
+        ));
+    }
+    let status = Command::new(target)
+        .args(argv)
+        .status()
+        .unwrap_or_else(|err| die(format!("failed to run {}: {err}", target.display())));
+    drop(concealed);
+    std::process::exit(status.code().unwrap_or(1));
+}
+
+#[cfg(windows)]
+mod windows_job {
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    /// Creates the job and puts this process in it. The handle is never
+    /// closed: the system closes it when this process exits, and that
+    /// is what ends the rest of the job.
+    pub(super) fn hold_children() -> std::io::Result<()> {
+        // SAFETY: plain Win32 calls on a handle this function owns; the
+        // limit structure is zeroed and then filled as the API expects.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_ref(&limits).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            ) == 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            if AssignProcessToJobObject(job, GetCurrentProcess()) == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

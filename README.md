@@ -72,6 +72,33 @@ Only that exact shape is read this way: `--config <file>` (or `-K`),
 alone or behind `-q`/`--disable`. Any other invocation is a command
 line, as before, and a `--config` inside it is curl's to handle.
 
+## On Windows
+
+The Windows tarball holds `latchkey-curl-router.exe` and
+`curl-impersonate.exe`, and the router looks for `curl-impersonate.exe`
+beside itself and for `curl.exe` on `PATH` (Windows 10 and later ship
+one in `System32`). Three things differ from the other platforms:
+
+1. **Nothing is exec'd**, since Windows cannot replace a running
+   process. The router starts the curl it picks as a child that shares
+   its stdin, stdout and stderr, waits for it, and exits with its exit
+   code. Before that it puts itself in a job object made with
+   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, which the child inherits, so
+   a router its caller kills takes its curl with it rather than leaving
+   it running on with the caller's pipes.
+2. **Latchkey conceals nothing there.** A Windows process inherits no
+   descriptor it can open by path, so latchkey runs the router with
+   its arguments, credentials included, on the command line, and the
+   router hands them on the same way.
+3. **A config file handed to the router is passed on by name.** For a
+   caller that does run it as `--config <file>`, the router writes the
+   arguments it hands on to a new file in the user's temporary
+   directory, which other users cannot read, and removes it once the
+   curl has exited. A router killed before then leaves it there.
+
+The impersonator trusts the Windows certificate store, as upstream's
+Windows build does (`CURL_CA_NATIVE`).
+
 ## The desktop proxy
 
 A request can be made to leave from one of the user's own computers
@@ -252,7 +279,7 @@ curl-impersonate/
   pin.env              the upstream tag and commit we build
   build.sh             upstream's CMake build plus our flags
   cc-static-cxx        the C compiler wrapper the musl legs need
-  install-build-tools.sh  the pinned CMake and ninja for the darwin and linux-gnu legs
+  install-build-tools.sh  the pinned CMake and ninja for the darwin and linux-gnu legs, NASM for windows
   accepted-vulnerabilities.txt  known vulnerabilities the check lets through, each with why and until when
 scripts/
   check_upstream.py    known vulnerabilities in what the pinned upstream bundles
@@ -263,12 +290,12 @@ integration/           real latchkey through the router, a Go test
     ci.yml             fmt, clippy, test, and a zizmor audit of the workflows, on every push and PR
     integration.yml    the integration test, on every push and PR and daily
     vulnerabilities.yml  the vulnerability checks, daily and on every change to a pin
-    release.yml        builds both binaries for six triples; publishes on a v* tag
+    release.yml        builds both binaries for seven triples; publishes on a v* tag
 ```
 
 ```sh
 cd latchkey-curl-router
-cargo test                     # the router's unit and exec tests
+cargo test                     # the router's unit tests, and its exec tests off Windows
 cargo build --release          # target/release/latchkey-curl-router
 ```
 
@@ -311,9 +338,11 @@ The pieces, in the order they run:
 
 1. `curl-impersonate/pin.env` names the upstream tag **and commit**
    (the tag alone can move).
-2. `release.yml` clones that commit on each of six runners and runs
+2. `release.yml` clones that commit on each of seven runners and runs
    `curl-impersonate/build.sh`: upstream's CMake build plus our flags.
    The musl legs run the same script inside an `alpine:3.21` container.
+   The Windows leg runs it in Git Bash, and there it runs upstream's own
+   `win/build.bat`, as upstream's CI does.
    Upstream's CMake fetches curl, BoringSSL, nghttp2, nghttp3, ngtcp2,
    brotli, zstd, zlib and c-ares by URL **with a pinned sha256 each**.
    The tools the build runs are pinned as far as they can be; see
@@ -348,10 +377,16 @@ creating the release, so a release exists only if the check passes.
 Each tarball's `SOURCE` file names this repo's commit and the upstream
 curl-impersonate commit as plain text, for readers without `gh`.
 
-The six triples: `aarch64-apple-darwin`, `x86_64-apple-darwin`,
+The seven triples: `aarch64-apple-darwin`, `x86_64-apple-darwin`,
 `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
-`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`. The musl
-tarballs are fully static and run on any Linux.
+`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`,
+`x86_64-pc-windows-msvc`. The musl tarballs are fully static and run on
+any Linux; the Windows binaries link the C runtime statically and need
+no Visual C++ redistributable.
+
+Each leg also runs the staged router the way latchkey does: a request
+marked with `X-Imbue-Impersonate` must present Chrome's fingerprint, and
+an unmarked one, sent to the system curl, must not.
 
 `build.sh` runs by hand too (`build.sh <triple> <upstream checkout> <out
 dir>`; a mac leg takes about two minutes and needs cmake and ninja,
@@ -383,7 +418,8 @@ Three build choices worth knowing about:
 
 Linux binaries read the host's CA store (`/etc/ssl/certs`), the way the
 system curl does; `SSL_CERT_FILE` overrides it. macOS binaries use the
-system trust store through Apple's Security framework.
+system trust store through Apple's Security framework, and Windows
+binaries the Windows certificate store.
 
 **The musl legs are meant to be reproducible.** At upstream v2.2.2 the
 `aarch64-unknown-linux-musl` binary built on a GitHub arm64 runner was
@@ -411,8 +447,10 @@ sha256sum out/curl-impersonate-aarch64-unknown-linux-musl/curl-impersonate   # c
 | upstream source and its dependencies | `pin.env` (tag and commit); upstream's `URL_HASH` per tarball |
 | Rust toolchain | `rust-toolchain.toml`; crates by `Cargo.lock`, built `--locked` |
 | GitHub Actions | commit SHA |
-| runner images | name and version (`ubuntu-24.04`, `macos-26`, `macos-15-intel`), never `-latest` |
+| runner images | name and version (`ubuntu-24.04`, `macos-26`, `macos-15-intel`, `windows-2022`), never `-latest` |
 | CMake and ninja (darwin, linux-gnu) | version and sha256 in `curl-impersonate/install-build-tools.sh` |
+| NASM (windows) | version and sha256 in `curl-impersonate/install-build-tools.sh` |
+| CMake, ninja and C compiler, windows | **not pinned beyond the runner image**: the Visual Studio `windows-2022` carries, whose `vcvars` upstream's `win/build.bat` calls; it puts that Visual Studio's CMake, ninja and `clang-cl` first on `PATH` |
 | the container images (linux-gnu, linux-musl) | `ubuntu:24.04` and `alpine:3.21`, each by the digest of its multi-platform index in `release.yml` |
 | C compiler, linux-gnu | gcc and the rest of build-essential from one snapshot of Ubuntu's archive, the stamp in `curl-impersonate/install-ubuntu-packages.sh` |
 | C compiler, darwin | `XCODE_VERSION` in `release.yml`, an Xcode both macOS runner images carry; the deployment target is macOS 11.0 |

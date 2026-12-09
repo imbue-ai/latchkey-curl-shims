@@ -27,6 +27,10 @@
 #   next fix.
 # - darwin: the Xcode named in XCODE_VERSION below, which both macOS
 #   runner images carry.
+# - windows: upstream's own win/build.bat, with clang-cl from the
+#   Visual Studio the runner image carries, the image upstream's CI
+#   builds on. Its CMake and ninja are that Visual Studio's too: vcvars
+#   puts them first on PATH. NASM is pinned by sha256.
 # The darwin and linux-gnu legs use the CMake and ninja
 # curl-impersonate/install-build-tools.sh pins by sha256. `docker run`
 # rather than the job-level `container:` because GitHub cannot run its
@@ -78,6 +82,18 @@ jobs:
             runs-on: ubuntu-24.04
           - triple: aarch64-unknown-linux-musl
             runs-on: ubuntu-24.04-arm
+          # windows-2022, as upstream's own Windows build: its
+          # win/build.bat needs Visual Studio's clang-cl.
+          - triple: x86_64-pc-windows-msvc
+            runs-on: windows-2022
+            exe: .exe
+    # Git Bash on the Windows leg, the same bash everywhere else.
+    defaults:
+      run:
+        shell: bash
+    env:
+      # The executables' suffix: `.exe` on Windows, empty elsewhere.
+      EXE: ${{ matrix.exe }}
 
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -125,13 +141,18 @@ jobs:
       # No Go: BoringSSL needs it only for its tests and its FIPS build,
       # and upstream builds it with neither. The linux-gnu legs run these
       # inside their container (below), so they are on its PATH there too.
-      - name: Install the pinned CMake and ninja
+      # The Windows leg gets NASM alone (install-build-tools.sh says why),
+      # and GITHUB_PATH takes Windows paths there.
+      - name: Install the pinned build tools
         if: ${{ !endsWith(matrix.triple, '-musl') }}
         env:
           TRIPLE: ${{ matrix.triple }}
         run: |
           set -euo pipefail
           tools="$(curl-impersonate/install-build-tools.sh "${TRIPLE}" "${RUNNER_TEMP}/build-tools")"
+          if [[ "${RUNNER_OS}" == Windows ]]; then
+              tools="$(while read -r dir; do cygpath -w "${dir}"; done <<< "${tools}")"
+          fi
           echo "${tools}" >> "$GITHUB_PATH"
           echo "BUILD_TOOLS_PATH=$(paste -sd: <<< "${tools}")" >> "$GITHUB_ENV"
 
@@ -162,7 +183,7 @@ jobs:
               echo "bin=latchkey-curl-router/target/${TRIPLE}/release/latchkey-curl-router" >> "$GITHUB_OUTPUT"
           else
               cargo build --release --locked
-              echo "bin=latchkey-curl-router/target/release/latchkey-curl-router" >> "$GITHUB_OUTPUT"
+              echo "bin=latchkey-curl-router/target/release/latchkey-curl-router${EXE}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Fetch upstream at the pinned commit
@@ -222,7 +243,7 @@ jobs:
           TRIPLE: ${{ matrix.triple }}
         run: |
           set -euo pipefail
-          bin="out/curl-impersonate-${TRIPLE}/curl-impersonate"
+          bin="out/curl-impersonate-${TRIPLE}/curl-impersonate${EXE}"
           "${bin}" -sS --compressed --impersonate chrome150 https://tls.browserleaks.com/json > fp.json
           cat fp.json
           grep -q '"ja4": *"t13d1516h2_8daaf6152771_' fp.json
@@ -267,18 +288,38 @@ jobs:
           set -euo pipefail
           stage="latchkey-curl-shims-${TRIPLE}"
           mkdir -p "${stage}"
-          cp "${ROUTER}" "${stage}/latchkey-curl-router"
-          cp "out/curl-impersonate-${TRIPLE}/curl-impersonate" "${stage}/curl-impersonate"
+          cp "${ROUTER}" "${stage}/latchkey-curl-router${EXE}"
+          cp "out/curl-impersonate-${TRIPLE}/curl-impersonate${EXE}" "${stage}/curl-impersonate${EXE}"
           cp "out/curl-impersonate-${TRIPLE}"/LICENSE-* "${stage}/"
           {
               echo "${REPOSITORY} ${GITHUB_SHA} (${REF_NAME})"
               cat "out/curl-impersonate-${TRIPLE}/SOURCE"
           } > "${stage}/SOURCE"
           cat "${stage}/SOURCE"
-          chmod +x "${stage}/latchkey-curl-router" "${stage}/curl-impersonate"
-          "${stage}/curl-impersonate" --version
+          chmod +x "${stage}/latchkey-curl-router${EXE}" "${stage}/curl-impersonate${EXE}"
+          "${stage}/curl-impersonate${EXE}" --version
           tar -czf "${stage}.tar.gz" "${stage}"
           ls -l "${stage}.tar.gz"
+
+      # The staged pair, run the way latchkey runs it: a marked request
+      # leaves with Chrome's fingerprint through the router's own exec
+      # path (on Windows, a child in a job), and an unmarked one goes to
+      # the system curl, whose fingerprint is not Chrome's.
+      - name: Smoke-test the router
+        env:
+          TRIPLE: ${{ matrix.triple }}
+        run: |
+          set -euo pipefail
+          router="latchkey-curl-shims-${TRIPLE}/latchkey-curl-router${EXE}"
+          "${router}" -sS --compressed -H 'X-Imbue-Impersonate: 1' https://tls.browserleaks.com/json > marked.json
+          grep -q '"ja4": *"t13d1516h2_8daaf6152771_' marked.json
+          "${router}" -sS https://tls.browserleaks.com/json > unmarked.json
+          if grep -q '"ja4": *"t13d1516h2_8daaf6152771_' unmarked.json; then
+              echo "ERROR: an unmarked request presented Chrome's fingerprint" >&2
+              exit 1
+          fi
+          echo "marked: $(grep -o '"ja4": *"[^"]*"' marked.json)"
+          echo "unmarked: $(grep -o '"ja4": *"[^"]*"' unmarked.json)"
 
       # The tarball is what a release serves; the binaries are attested
       # too so an extracted copy can be checked on its own.
@@ -286,8 +327,8 @@ jobs:
         with:
           subject-path: |
             latchkey-curl-shims-${{ matrix.triple }}.tar.gz
-            latchkey-curl-shims-${{ matrix.triple }}/latchkey-curl-router
-            latchkey-curl-shims-${{ matrix.triple }}/curl-impersonate
+            latchkey-curl-shims-${{ matrix.triple }}/latchkey-curl-router${{ matrix.exe }}
+            latchkey-curl-shims-${{ matrix.triple }}/curl-impersonate${{ matrix.exe }}
 
       # --source-ref ties each attestation to the ref this run built, so
       # one made by a workflow_dispatch run of some branch does not pass
@@ -301,8 +342,8 @@ jobs:
           set -euo pipefail
           for subject in \
               "latchkey-curl-shims-${TRIPLE}.tar.gz" \
-              "latchkey-curl-shims-${TRIPLE}/latchkey-curl-router" \
-              "latchkey-curl-shims-${TRIPLE}/curl-impersonate"; do
+              "latchkey-curl-shims-${TRIPLE}/latchkey-curl-router${EXE}" \
+              "latchkey-curl-shims-${TRIPLE}/curl-impersonate${EXE}"; do
               gh attestation verify "${subject}" -R "${REPOSITORY}" \
                   --signer-workflow "${REPOSITORY}/.github/workflows/release.yml" \
                   --source-ref "${GITHUB_REF}" --deny-self-hosted-runners

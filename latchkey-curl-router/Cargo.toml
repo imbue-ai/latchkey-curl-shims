@@ -1,6 +1,6 @@
 [package]
 name = "latchkey-curl-router"
-version = "0.8.1"
+version = "0.9.0"
 edition = "2021"
 rust-version = "1.83"
 description = "A drop-in curl that routes marked requests to a Chrome-impersonating curl"
@@ -8,9 +8,14 @@ repository = "https://github.com/imbue-ai/latchkey-curl-shims"
 publish = false
 
 [dependencies]
-libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [profile.release]
 strip = true
