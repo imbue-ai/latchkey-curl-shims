@@ -108,7 +108,11 @@ def upstream_versions(commit):
 
 
 def version_tuple(version):
-    return tuple(int(part) for part in re.findall(r"\d+", version))
+    """The numbers in `version`, less trailing zeros, so 1.4 and 1.4.0 are equal."""
+    parts = [int(part) for part in re.findall(r"\d+", version)]
+    while parts and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
 
 
 def in_osv_ranges(version, ranges):
@@ -152,19 +156,62 @@ def curl_findings(version):
     return found
 
 
+def cpe_match_covers(cpe_match, cpe_product, version):
+    """Whether one of an NVD record's `cpeMatch` entries says `version` of
+    `cpe_product` (vendor:product) is vulnerable: an exact version must
+    equal it, and `*` must hold it within the entry's `versionStart*` and
+    `versionEnd*` bounds."""
+    if not cpe_match.get("vulnerable"):
+        return False
+    fields = re.split(r"(?<!\\):", cpe_match["criteria"])
+    if len(fields) < 7 or fields[2] != "a" or f"{fields[3]}:{fields[4]}" != cpe_product:
+        return False
+    cpe_version, update = fields[5], fields[6]
+    wanted = version_tuple(version)
+    if cpe_version != "*":
+        return update in ("*", "-") and version_tuple(cpe_version) == wanted
+    bounds = [
+        ("versionStartIncluding", lambda bound: bound <= wanted),
+        ("versionStartExcluding", lambda bound: bound < wanted),
+        ("versionEndIncluding", lambda bound: wanted <= bound),
+        ("versionEndExcluding", lambda bound: wanted < bound),
+    ]
+    return all(test(version_tuple(cpe_match[key])) for key, test in bounds if key in cpe_match)
+
+
+def nvd_affects(cve, cpe_product, version):
+    return any(
+        cpe_match_covers(cpe_match, cpe_product, version)
+        for configuration in cve.get("configurations", [])
+        for node in configuration.get("nodes", [])
+        for cpe_match in node.get("cpeMatch", [])
+    )
+
+
 def nvd_findings(cpe_product, version):
-    match_string = f"cpe:2.3:a:{cpe_product}:{version}:*:*:*:*:*:*:*"
+    """The CVEs NVD lists for the product whose own CPE matches cover
+    `version`. The match is made here, not by putting the version in
+    `virtualMatchString`: NVD then returns a CVE that names one exact
+    version for every version (zlib 1.1.4's for zlib 1.4)."""
     product_url = f"https://services.nvd.nist.gov/rest/json/cpes/2.0?cpeMatchString=cpe:2.3:a:{cpe_product}&resultsPerPage=1"
     if fetch_json(product_url)["totalResults"] == 0:
         raise SourceError(f"NVD lists no product {cpe_product}: the name in LIBRARIES is wrong")
     time.sleep(NVD_PAUSE_SECONDS)
-    result = fetch_json(f"{NVD_URL}?virtualMatchString={match_string}")
-    time.sleep(NVD_PAUSE_SECONDS)
+    cves = []
+    while True:
+        result = fetch_json(f"{NVD_URL}?virtualMatchString=cpe:2.3:a:{cpe_product}&startIndex={len(cves)}")
+        time.sleep(NVD_PAUSE_SECONDS)
+        page = [item["cve"] for item in result.get("vulnerabilities", [])]
+        cves += page
+        if not page or len(cves) >= result["totalResults"]:
+            break
+    if len(cves) < result["totalResults"]:
+        raise SourceError(f"NVD said {cpe_product} has {result['totalResults']} CVEs and returned {len(cves)}")
     found = {}
-    for item in result.get("vulnerabilities", []):
-        cve = item["cve"]
-        description = next((d["value"] for d in cve.get("descriptions", []) if d.get("lang") == "en"), "")
-        found[cve["id"]] = description.split(". ")[0]
+    for cve in cves:
+        if nvd_affects(cve, cpe_product, version):
+            description = next((d["value"] for d in cve.get("descriptions", []) if d.get("lang") == "en"), "")
+            found[cve["id"]] = description.split(". ")[0]
     return found
 
 

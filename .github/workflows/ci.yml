@@ -1,4 +1,5 @@
-# Format, lint and test the router on every push and pull request.
+# Format, lint and test the router, and test scripts/check_upstream.py, on
+# every push and pull request.
 # The impersonating curl is only built by release.yml: it takes minutes
 # per leg and changes only when curl-impersonate/pin.env does.
 name: ci
@@ -40,6 +41,21 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+
+  # check_upstream.py's version matching, on NVD and OSV records shaped as
+  # those services return them; no network.
+  check-upstream:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: python3 -I -m unittest discover -s scripts -v
 
   # The workflows themselves, by zizmor's audits: unpinned actions,
   # credentials left on disk, template injection, excessive permissions.
