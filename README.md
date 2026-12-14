@@ -283,11 +283,12 @@ curl-impersonate/
   accepted-vulnerabilities.txt  known vulnerabilities the check lets through, each with why and until when
 scripts/
   check_upstream.py    known vulnerabilities in what the pinned upstream bundles
+  test_check_upstream.py  its version matching, on records shaped as NVD and OSV return them
 integration/           real latchkey through the router, a Go test
 .github/
   zizmor.yml           what the workflow audit lets through, each with why
   workflows/
-    ci.yml             fmt, clippy, test, and a zizmor audit of the workflows, on every push and PR
+    ci.yml             fmt, clippy, test, check_upstream.py's tests, and a zizmor audit of the workflows, on every push and PR
     integration.yml    the integration test, on every push and PR and daily
     vulnerabilities.yml  the vulnerability checks, daily and on every change to a pin
     release.yml        builds both binaries for seven triples; publishes on a v* tag
@@ -470,7 +471,11 @@ say which Xcodes the image has.
    pinned curl-impersonate fetches (curl, brotli, nghttp2, ngtcp2,
    nghttp3, zlib, zstd, c-ares) from upstream's `CMakeLists.txt` at the
    pinned commit, and looks each one up in curl's own `vuln.json`, in
-   NVD by CPE product and in OSV by repository. It fails on any
+   NVD by CPE product and in OSV by repository. NVD is asked for every
+   CVE of the product, and the check itself decides, from each CVE's CPE
+   matches, whether it covers the version: NVD's own version match
+   returns a CVE naming one exact version for every version. Its tests:
+   `python3 -I -m unittest discover -s scripts`. It fails on any
    vulnerability one of them reports that
    `curl-impersonate/accepted-vulnerabilities.txt` does not accept, on
    an upstream release newer than the pin that has been out for 30
