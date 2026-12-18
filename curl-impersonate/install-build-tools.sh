@@ -49,7 +49,9 @@ if [[ "${triple}" == x86_64-pc-windows-msvc ]]; then
     cd "${dest}"
     fetch "https://www.nasm.us/pub/nasm/releasebuilds/${nasm_version}/win64/${nasm_asset}" \
         "${nasm_asset}" 3ee4782247bcb874378d02f7eab4e294a84d3d15f3f6ee2de2f47a46aa7226e6
-    unzip -o -q "${nasm_asset}"
+    # Windows' own tar, which reads zip files: Git Bash's does not, and the
+    # runner's Git Bash has no unzip.
+    "$(cygpath -u "${SYSTEMROOT}")/System32/tar.exe" -xf "${nasm_asset}"
     echo "${dest}/nasm-${nasm_version}"
     exit 0
 fi
