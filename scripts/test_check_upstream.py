@@ -1,9 +1,14 @@
-"""Tests for check_upstream.py's version matching, on NVD and OSV records
-shaped as those services return them. No network.
+"""Tests for check_upstream.py: its version matching, on NVD and OSV records
+shaped as those services return them, and which fixes it takes as backported.
+No network.
 
     python3 -I -m unittest discover -s scripts
 """
 
+import contextlib
+import io
+import pathlib
+import tempfile
 import unittest
 from unittest import mock
 
@@ -147,6 +152,68 @@ class OsvRangesTest(unittest.TestCase):
         ranges = [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "1.4.0"}]}]
         self.assertFalse(check_upstream.in_osv_ranges("1.4", ranges))
         self.assertTrue(check_upstream.in_osv_ranges("1.3.9", ranges))
+
+
+COMMIT = "0" * 40
+
+
+class BackportsTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = pathlib.Path(tmp.name)
+        (self.dir / "pin.env").write_text(f"UPSTREAM_TAG=v1\nUPSTREAM_COMMIT={COMMIT}\n")
+        (self.dir / "accepted.txt").write_text("")
+        (self.dir / "backports").mkdir()
+        (self.dir / "backports" / "01-CVE-0000-0001.patch").write_text("")
+
+    def check(self, *args, found=("CVE-0000-0001",), library="curl"):
+        """`main`'s exit status and report, with `library` bundled and `found` known for it."""
+        known = {cve: "a bug" for cve in found}
+        argv = ["check_upstream", "--pin", f"{self.dir}/pin.env", "--accepted", f"{self.dir}/accepted.txt"]
+        argv += ["--backports", f"{self.dir}/backports", "--skip-release-check", *args]
+        out = io.StringIO()
+        with (
+            mock.patch.object(check_upstream, "upstream_versions", lambda commit: ({library: "1.0"}, "", [])),
+            mock.patch.object(check_upstream, "curl_findings", lambda version: known),
+            mock.patch.object(check_upstream, "nvd_findings", lambda product, version: {}),
+            mock.patch.object(check_upstream, "osv_findings", lambda repository, version: known),
+            mock.patch("sys.argv", argv),
+            contextlib.redirect_stdout(out),
+        ):
+            return check_upstream.main(), out.getvalue()
+
+    def source(self, *lines):
+        path = self.dir / "SOURCE"
+        path.write_text("\n".join([f"lexiforest/curl-impersonate {COMMIT}", *lines, "built by someone", ""]))
+        return str(path)
+
+    def test_a_backported_fix_is_not_a_finding(self):
+        status, report = self.check()
+        self.assertEqual(status, 0, report)
+        self.assertIn("fixed by our backport", report)
+
+    def test_another_cve_is_still_a_finding(self):
+        status, report = self.check(found=("CVE-0000-0001", "CVE-0000-0002"))
+        self.assertEqual(status, 1)
+        self.assertIn("- curl 1.0: CVE-0000-0002", report)
+        self.assertNotIn("- curl 1.0: CVE-0000-0001", report)
+
+    def test_a_curl_backport_does_not_cover_another_library(self):
+        self.assertEqual(self.check(library="zlib")[0], 1)
+
+    def test_a_release_built_without_the_backport_is_a_finding(self):
+        """This checkout holds the patch, but the release being checked predates it."""
+        self.assertEqual(self.check("--source", self.source())[0], 1)
+
+    def test_a_release_built_with_the_backport_is_not(self):
+        status, report = self.check("--source", self.source("backported to curl: CVE-0000-0001"))
+        self.assertEqual(status, 0, report)
+
+    def test_a_patch_that_names_no_cve_is_refused(self):
+        (self.dir / "backports" / "fix.patch").write_text("")
+        with self.assertRaises(SystemExit):
+            self.check()
 
 
 if __name__ == "__main__":

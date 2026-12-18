@@ -6,9 +6,14 @@ version of every library upstream's CMakeLists.txt fetches at that commit,
 and asks three sources which published vulnerabilities affect each version:
 curl's own vuln.json (for curl), NVD by CPE product, and OSV by repository.
 A vulnerability any one of them reports is a finding unless
+curl-impersonate/backports/ holds its fix, or
 curl-impersonate/accepted-vulnerabilities.txt names it, with a reason and
 an expiry date. Also reports an upstream release newer than the pin that
 has been out longer than the grace period.
+
+With `--source`, checks an existing release instead: the upstream commit and
+the backports come from the SOURCE file in its tarball, since this checkout
+may hold a fix that release was built without.
 
 Exit status: 0 with no findings, 1 with findings, 2 when a source could not
 be read (a lookup that failed is never reported as "nothing found").
@@ -244,6 +249,29 @@ def read_accepted(path, today):
     return accepted
 
 
+def read_backports(directory):
+    """The curl CVEs `directory` holds a fix for: `<order>-<CVE>.patch`."""
+    if not os.path.isdir(directory):
+        return set()
+    cves = set()
+    for name in sorted(os.listdir(directory)):
+        match = re.fullmatch(r"\d+-(CVE-\d+-\d+)\.patch", name)
+        if not match:
+            raise SystemExit(f"{directory}/{name}: want `<order>-<CVE>.patch`")
+        cves.add(match.group(1))
+    return cves
+
+
+def read_source(path):
+    """The upstream commit and the backported curl CVEs a release's SOURCE names."""
+    with open(path) as file:
+        text = file.read()
+    commit = re.search(r"^lexiforest/curl-impersonate ([0-9a-f]{40})$", text, re.MULTILINE)
+    if not commit:
+        raise SystemExit(f"{path}: names no lexiforest/curl-impersonate commit")
+    return commit.group(1), set(re.findall(r"^backported to curl: (CVE-\d+-\d+)$", text, re.MULTILINE))
+
+
 def newer_release(tag, token):
     headers = {"Accept": "application/vnd.github+json"}
     if token:
@@ -262,12 +290,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--pin", default="curl-impersonate/pin.env")
     parser.add_argument("--accepted", default="curl-impersonate/accepted-vulnerabilities.txt")
-    parser.add_argument("--upstream-commit", help="check this commit instead of the pin's")
+    parser.add_argument("--backports", default="curl-impersonate/backports")
+    which = parser.add_mutually_exclusive_group()
+    which.add_argument("--upstream-commit", help="check this commit instead of the pin's")
+    which.add_argument("--source", help="check the release this SOURCE file came from instead of the pin")
     parser.add_argument("--skip-release-check", action="store_true")
     args = parser.parse_args()
 
-    tag, commit = read_pin(args.pin)
-    commit = args.upstream_commit or commit
+    if args.source:
+        commit, backports = read_source(args.source)
+        tag = "(from SOURCE)"
+    else:
+        tag, commit = read_pin(args.pin)
+        commit = args.upstream_commit or commit
+        backports = read_backports(args.backports)
     today = datetime.date.today()
     accepted = read_accepted(args.accepted, today)
 
@@ -288,17 +324,20 @@ def main():
                     found.setdefault(vuln_id, summary)
             for vuln_id, summary in osv_findings(repository, version).items():
                 found.setdefault(vuln_id, summary)
-            open_ids = sorted(i for i in found if (i, name) not in accepted)
-            lines.append(f"- **{name} {version}**: {len(found)} known, {len(open_ids)} not accepted")
+            fixed = backports & found.keys() if name == "curl" else set()
+            open_ids = sorted(i for i in found if i not in fixed and (i, name) not in accepted)
+            lines.append(f"- **{name} {version}**: {len(found)} known, {len(fixed)} fixed by a backport, {len(open_ids)} not accepted")
             for vuln_id in sorted(found):
                 until, reason = accepted.get((vuln_id, name), (None, None))
                 note = f" (accepted until {until}: {reason})" if until else ""
+                if vuln_id in fixed:
+                    note = " (fixed by our backport)"
                 lines.append(f"  - {vuln_id}: {found[vuln_id]}{note}")
             findings += [f"{name} {version}: {vuln_id}" for vuln_id in open_ids]
         lines.append(f"- BoringSSL `{boringssl}`: no releases to look up; not checked here")
         for variable in unknown:
             findings.append(f"upstream pins {variable}, which this check does not know: add it to LIBRARIES")
-        if not args.skip_release_check:
+        if not args.source and not args.skip_release_check:
             behind = newer_release(tag, os.environ.get("GITHUB_TOKEN"))
             if behind:
                 findings.append(behind)
