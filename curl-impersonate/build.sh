@@ -11,12 +11,13 @@
 #
 # Writes <out-dir>/curl-impersonate-<triple>/ holding the stripped
 # binary, the license notices of everything linked into it, and a SOURCE
-# file naming the upstream commit and the build.
+# file naming the upstream commit, the fixes in backports/ and the build.
 set -euo pipefail
 
 triple="$1"
 upstream="$2"
 out="$3"
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Mirrors upstream's own Linux builds: the binary reads the host's CA
 # store the way the system curl does; SSL_CERT_FILE overrides it.
@@ -27,7 +28,7 @@ linux_ca_flags=(-DCURL_CA_PATH=/etc/ssl/certs -DCURL_CA_BUNDLE=/etc/ssl/certs/ca
 # and the clock, so every leg reports the same ones and a rebuild of the
 # same commit gives the same bytes. Inside the musl container there is no
 # git, so the workflow passes SOURCE_DATE_EPOCH in.
-upstream_tag="$(sed -n 's/^UPSTREAM_TAG=//p' "$(dirname "${BASH_SOURCE[0]}")/pin.env")"
+upstream_tag="$(sed -n 's/^UPSTREAM_TAG=//p' "${here}/pin.env")"
 export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "${upstream}" log -1 --format=%ct)}"
 
 # IDN is off everywhere: we never resolve an internationalized host, and
@@ -51,7 +52,6 @@ case "${triple}" in
         # Upstream hands no linker flags on to its sub-builds, but it does
         # hand on the compilers, so the wrappers make every executable
         # link static, curl's included; see cc-static-cxx.
-        here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
         args+=(-DCMAKE_C_COMPILER="${here}/cc-static-cxx" -DCMAKE_CXX_COMPILER="${here}/c++-static")
         ;;
     *)
@@ -59,6 +59,20 @@ case "${triple}" in
         exit 1
         ;;
 esac
+
+# Upstream's CMake applies one patch file to curl, so ours go at the end of
+# it. The first line of each names its CVE, which is how a second run over
+# the same checkout knows it is already there. A patch that no longer
+# applies, as after a pin bump, fails the build.
+backported=()
+for patch in "${here}"/backports/*.patch; do
+    [[ -e "${patch}" ]] || continue
+    title="$(head -n 1 "${patch}")"
+    backported+=("${title##* }")
+    if ! grep -qF "${title}" "${upstream}/patches/curl.patch"; then
+        cat "${patch}" >> "${upstream}/patches/curl.patch"
+    fi
+done
 
 # Every upstream source tarball (curl, BoringSSL, nghttp2/3, ngtcp2,
 # brotli, zstd, zlib, c-ares) is fetched by upstream's CMakeLists.txt with a
@@ -111,6 +125,9 @@ cp "${deps}/zlib/LICENSE" "${stage}/LICENSE-zlib"
 cp "${deps}/cares/LICENSE.md" "${stage}/LICENSE-c-ares"
 {
     echo "lexiforest/curl-impersonate ${commit}"
+    for cve in ${backported[@]+"${backported[@]}"}; do
+        echo "backported to curl: ${cve}"
+    done
     echo "built by ${BUILD_URL:-$(hostname) $(date -u +%Y-%m-%dT%H:%M:%SZ)}"
 } > "${stage}/SOURCE"
 echo "build.sh: staged ${stage}"

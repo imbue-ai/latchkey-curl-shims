@@ -8,7 +8,7 @@ expects:
 | binary | what it is |
 |---|---|
 | `latchkey-curl-router` | The `curl` that `LATCHKEY_CURL` points at. A small Rust program: an invocation whose service's desktop-proxy rules (below) name a connected desktop is rewritten onto the latchkey gateway on that computer. Otherwise, an invocation carrying the private `X-Imbue-Impersonate` header is rewritten (that header and the caller's browser-identity headers dropped, `--impersonate <profile>` put in front; the profile comes from the header's value, see below) and handed to the impersonating curl next to it. Anything else goes to the system `curl` untouched. |
-| `curl-impersonate` | Upstream [curl-impersonate](https://github.com/lexiforest/curl-impersonate), unmodified: a curl with a patched BoringSSL and a built-in `--impersonate <browser>` flag that presents Chrome's TLS and HTTP/2 fingerprint. **On its own it does not impersonate**: without `--impersonate` it is a plain curl 8.x and gets the same `403` a stock curl does. The router is what adds the flag. |
+| `curl-impersonate` | Upstream [curl-impersonate](https://github.com/lexiforest/curl-impersonate), with curl's own security fixes where upstream's curl lacks them (["Backported fixes"](#backported-fixes)): a curl with a patched BoringSSL and a built-in `--impersonate <browser>` flag that presents Chrome's TLS and HTTP/2 fingerprint. **On its own it does not impersonate**: without `--impersonate` it is a plain curl 8.x and gets the same `403` a stock curl does. The router is what adds the flag. |
 
 Some of the hosts datalib mirrors, `claude.ai` and `chatgpt.com` today,
 reject any client whose TLS handshake does not look like a browser's. A
@@ -278,12 +278,13 @@ latchkey-curl-router/  the router, a Cargo crate
 curl-impersonate/
   pin.env              the upstream tag and commit we build
   build.sh             upstream's CMake build plus our flags
+  backports/           curl's own security fixes, applied on top of upstream's patch
   cc-static-cxx        the C compiler wrapper the musl legs need
   install-build-tools.sh  the pinned CMake and ninja for the darwin and linux-gnu legs, NASM for windows
   accepted-vulnerabilities.txt  known vulnerabilities the check lets through, each with why and until when
 scripts/
   check_upstream.py    known vulnerabilities in what the pinned upstream bundles
-  test_check_upstream.py  its version matching, on records shaped as NVD and OSV return them
+  test_check_upstream.py  its version matching, on records shaped as NVD and OSV return them, and its backports
 integration/           real latchkey through the router, a Go test
 .github/
   zizmor.yml           what the workflow audit lets through, each with why
@@ -375,8 +376,9 @@ The same command works on an extracted `latchkey-curl-router` or
 `curl-impersonate`. The build job verifies its own attestations right
 after signing and the publish job verifies every tarball again before
 creating the release, so a release exists only if the check passes.
-Each tarball's `SOURCE` file names this repo's commit and the upstream
-curl-impersonate commit as plain text, for readers without `gh`.
+Each tarball's `SOURCE` file names this repo's commit, the upstream
+curl-impersonate commit and the CVEs whose fixes we backported, as plain
+text, for readers without `gh`.
 
 The seven triples: `aarch64-apple-darwin`, `x86_64-apple-darwin`,
 `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
@@ -476,7 +478,8 @@ say which Xcodes the image has.
    matches, whether it covers the version: NVD's own version match
    returns a CVE naming one exact version for every version. Its tests:
    `python3 -I -m unittest discover -s scripts`. It fails on any
-   vulnerability one of them reports that
+   vulnerability one of them reports that `curl-impersonate/backports/`
+   does not fix and
    `curl-impersonate/accepted-vulnerabilities.txt` does not accept, on
    an upstream release newer than the pin that has been out for 30
    days, and on any source it could not read. BoringSSL has no releases
@@ -491,6 +494,26 @@ accepted. To run it by hand: `python3 -I scripts/check_upstream.py
 Each accepted line names the vulnerability, the library, a date and why
 it does not apply or is tolerated for now. On its date the line stops
 counting and the check fails again, so the decision is made afresh.
+
+To check a release rather than this checkout, pass the `SOURCE` file from
+its tarball: `--source SOURCE`. The upstream commit and the backports are
+then the ones that release was built with, so a fix added here since does
+not hide that the release lacks it.
+
+### Backported fixes
+
+curl publishes a fix and its advisory together, in a new curl release, and
+upstream curl-impersonate takes days or weeks to move its patch to that
+release. Until it does, `curl-impersonate/backports/` carries curl's own
+fixes for the code this build compiles. `build.sh` appends them to
+upstream's `patches/curl.patch` in file name order.
+
+To add one, put curl's fix commit, `lib/`, `src/` and `include/` only, in
+`backports/<order>-<CVE>.patch`. Its first line must be
+`latchkey-curl-shims backport: <CVE>`, and the lines after it say which
+commit it is and what had to change to fit. A vulnerability in code the
+build leaves out (another TLS library, libssh2) goes in
+`accepted-vulnerabilities.txt` instead.
 
 ## Bumping the upstream pin
 
@@ -508,7 +531,9 @@ When upstream tags a version with a newer `chromeNNN`:
    in `build.sh`, and a change to what it passes to curl's own build can
    break the musl legs' static link.
 2. Edit `curl-impersonate/pin.env`: new `UPSTREAM_TAG` and
-   `UPSTREAM_COMMIT`.
+   `UPSTREAM_COMMIT`. If the new tag bundles a newer curl, delete the
+   `backports/` patches and the accepted lines which that curl fixes; a
+   patch left behind fails the build.
 3. Bump `DEFAULT_PROFILE` in `latchkey-curl-router/src/main.rs` if the point was a newer
    Chrome, and the JA4 in `release.yml`'s smoke test: load
    `https://tls.browserleaks.com/json` in Chrome and compare with what

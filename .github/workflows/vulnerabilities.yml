@@ -3,7 +3,8 @@
 #
 # - upstream: scripts/check_upstream.py looks up every library the pinned
 #   curl-impersonate bundles in curl's vuln.json, NVD and OSV, and fails on
-#   one that curl-impersonate/accepted-vulnerabilities.txt does not accept.
+#   one that curl-impersonate/backports/ does not fix and
+#   curl-impersonate/accepted-vulnerabilities.txt does not accept.
 #   It also fails when upstream has had a newer release out for 30 days.
 # - router: cargo audit of latchkey-curl-router's Cargo.lock against the
 #   RustSec database.
@@ -20,6 +21,7 @@ on:
     paths:
       - curl-impersonate/pin.env
       - curl-impersonate/accepted-vulnerabilities.txt
+      - curl-impersonate/backports/**
       - scripts/check_upstream.py
       - latchkey-curl-router/Cargo.lock
       - .github/workflows/vulnerabilities.yml
@@ -27,6 +29,7 @@ on:
     paths:
       - curl-impersonate/pin.env
       - curl-impersonate/accepted-vulnerabilities.txt
+      - curl-impersonate/backports/**
       - scripts/check_upstream.py
       - latchkey-curl-router/Cargo.lock
       - .github/workflows/vulnerabilities.yml
@@ -104,7 +107,7 @@ jobs:
       - run: |
           set -euo pipefail
           title="Known vulnerabilities in what the release ships"
-          body="$(printf 'The scheduled vulnerability check failed: %s\n\n%s\n\nFix by bumping the pin (README.md, "Bumping the upstream pin"), or, where the finding does not apply to us, add it with a reason and a date to curl-impersonate/accepted-vulnerabilities.txt.' "${RUN_URL}" "${REPORT}")"
+          body="$(printf 'The scheduled vulnerability check failed: %s\n\n%s\n\nFix by bumping the pin (README.md, "Bumping the upstream pin"), by backporting the fix (README.md, "Backported fixes"), or, where the finding does not apply to us, add it with a reason and a date to curl-impersonate/accepted-vulnerabilities.txt.' "${RUN_URL}" "${REPORT}")"
           number=$(gh issue list --state open --search "in:title \"${title}\"" --json number,title \
             --jq "map(select(.title == \"${title}\")) | first | .number // empty")
           if [ -n "${number}" ]; then
